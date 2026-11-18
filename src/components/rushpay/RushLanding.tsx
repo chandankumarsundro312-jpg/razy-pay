@@ -76,7 +76,7 @@ export const RushLanding: React.FC<RushLandingProps> = ({
                 onClick={onOpenLogin}
                 className="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-sm uppercase tracking-wider shadow-xl shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-white/20"
               >
-                <span>SIGN IN</span>
+                <span>SIGN IN / UP</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>

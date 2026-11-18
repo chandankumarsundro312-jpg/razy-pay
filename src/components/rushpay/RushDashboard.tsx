@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import QRCode from 'qrcode';
 import {
   Wallet,
@@ -37,7 +37,9 @@ import {
   Coins,
   Banknote,
   UserPlus,
-  Share2
+  Share2,
+  History,
+  Flame
 } from 'lucide-react';
 import {
   UserProfile,
@@ -46,10 +48,21 @@ import {
   SellWithdrawRequest,
   LedgerEntry,
   ExchangeRateConfig,
-  RushPayPlatformConfig
+  RushPayPlatformConfig,
+  OrderRewardsStatus,
+  TaskProgressStatus,
+  DailyLoginStatus,
+  UnifiedOrderRecord,
+  RegisteredSettlementWallet
 } from '../../types/rushpay';
 import { rushApi } from '../../utils/rushApi';
 import { api } from '../../utils/api';
+import { HomeFeatureGrid } from './HomeFeatureGrid';
+import {
+  syncOrderToFirestore,
+  syncWithdrawalToFirestore,
+  syncUserToFirestore
+} from '../../lib/firestoreService';
 
 interface RushDashboardProps {
   profile: UserProfile;
@@ -57,6 +70,10 @@ interface RushDashboardProps {
   recentOrders: BuyOrder[];
   recentWithdrawals: SellWithdrawRequest[];
   recentLedger: LedgerEntry[];
+  orderRewards?: OrderRewardsStatus;
+  taskProgress?: TaskProgressStatus;
+  dailyLogin?: DailyLoginStatus;
+  unifiedOrders?: UnifiedOrderRecord[];
   teamStats?: {
     totalInvites: number;
     totalEarnedPaise: number;
@@ -75,6 +92,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   recentOrders,
   recentWithdrawals,
   recentLedger,
+  orderRewards,
+  taskProgress,
+  dailyLogin,
+  unifiedOrders = [],
   teamStats,
   rates,
   config,
@@ -227,6 +248,24 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     }, 500);
   }, [generateLevelPlans, buySelectedLevel, isRefreshingPlans]);
 
+  // Auto-refresh plan amounts whenever user returns (goes back) after tapping Receive
+  const wasOrderModalOpenRef = useRef(false);
+  useEffect(() => {
+    if (createdOrder) {
+      wasOrderModalOpenRef.current = true;
+    } else if (wasOrderModalOpenRef.current) {
+      wasOrderModalOpenRef.current = false;
+      const freshPlans = generateLevelPlans(buySelectedLevel, 6);
+      setLevelPlansMap((prev) => ({
+        ...prev,
+        [buySelectedLevel]: freshPlans
+      }));
+      setSelectedPlanId(null);
+      setBuyAmountInr('');
+      onRefreshData();
+    }
+  }, [createdOrder, buySelectedLevel, generateLevelPlans, onRefreshData]);
+
   // Withdraw / Sell State & Saved Wallets
   const [withdrawUnits, setWithdrawUnits] = useState<number | ''>('');
   const [withdrawMethod, setWithdrawMethod] = useState<'upi' | 'bank_neft'>('upi');
@@ -237,21 +276,14 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   const [withdrawPin, setWithdrawPin] = useState('');
   const [isSubmittingWithdraw, setIsSubmittingWithdraw] = useState(false);
 
-  // Registered Wallets & Modals state
-  interface RegisteredWallet {
-    id: string;
-    type: 'upi' | 'bank';
-    title: string;
-    accountIdentifier: string;
-    holderName: string;
-    provider?: 'phonepe' | 'paytm' | 'navi' | 'gpay' | 'bank';
-    bankName?: string;
-    ifsc?: string;
-    isDefault?: boolean;
-    createdAt: string;
-  }
+  // Registered Wallets & Modals state (persisted on server profile + localStorage mirror)
+  type RegisteredWallet = RegisteredSettlementWallet;
 
   const [savedWallets, setSavedWallets] = useState<RegisteredWallet[]>(() => {
+    if (Array.isArray(profile.savedWallets) && profile.savedWallets.length > 0) {
+      return profile.savedWallets;
+    }
+
     try {
       const stored = localStorage.getItem(`rush_wallets_${profile.id}`);
       if (stored) {
@@ -262,7 +294,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
       // fallback to profile
     }
 
-    // Initialize from permanently stored profile UPI ID
+    // Initialize from permanently stored profile UPI ID / Bank Account
     const initialList: RegisteredWallet[] = [];
     if (profile.upiId) {
       initialList.push({
@@ -275,12 +307,54 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
         createdAt: profile.createdAt || new Date().toISOString()
       });
     }
+    if (profile.bankAccount?.accountNumber) {
+      initialList.push({
+        id: `wallet_bank_${profile.id}`,
+        type: 'bank',
+        title: profile.bankAccount.bankName || 'Primary Bank Account',
+        accountIdentifier: profile.bankAccount.accountNumber,
+        holderName: profile.bankAccount.holderName || profile.fullName,
+        bankName: profile.bankAccount.bankName,
+        ifsc: profile.bankAccount.ifscCode,
+        isDefault: initialList.length === 0,
+        createdAt: profile.createdAt || new Date().toISOString()
+      });
+    }
     return initialList;
   });
+
+  const migratedLocalWalletsRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (Array.isArray(profile.savedWallets)) {
+      setSavedWallets(profile.savedWallets);
+      try {
+        localStorage.setItem(`rush_wallets_${profile.id}`, JSON.stringify(profile.savedWallets));
+      } catch {
+        // ignore storage quota errors
+      }
+      return;
+    }
+
+    // One-time migration: if user has locally saved wallets not yet pushed to server profile, save them on server
+    if (!migratedLocalWalletsRef.current && savedWallets.length > 0) {
+      migratedLocalWalletsRef.current = true;
+      rushApi
+        .saveWalletSettings({ savedWallets })
+        .then((res) => {
+          if (res?.profile) {
+            syncUserToFirestore({ profile: res.profile, wallet }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+  }, [profile.id, profile.savedWallets]);
 
   const [selectedUpiProvider, setSelectedUpiProvider] = useState<'phonepe' | 'paytm' | 'navi' | 'gpay'>('phonepe');
   const [isAddWalletOpen, setIsAddWalletOpen] = useState(false);
   const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
+  const [recordHistoryTab, setRecordHistoryTab] = useState<'Ongoing' | 'Successful' | 'Failed'>('Ongoing');
+  const [isBuyHistoryOpen, setIsBuyHistoryOpen] = useState(false);
+  const [buyHistoryFilter, setBuyHistoryFilter] = useState<'All' | 'Pending' | 'Completed' | 'Failed'>('All');
   const [newWalletType, setNewWalletType] = useState<'upi' | 'bank'>('upi');
   const [newWalletUpi, setNewWalletUpi] = useState('');
   const [newWalletHolder, setNewWalletHolder] = useState(profile.fullName || '');
@@ -323,7 +397,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   // Dynamic UPI QR Code for exact order amount
   const TARGET_UPI_ID = 'razypy@ptyes';
   const [orderQrUrl, setOrderQrUrl] = useState<string>('');
-  const [copiedTargetUpi, setCopiedTargetUpi] = useState<boolean>(false);
 
   const orderUpiUri = useMemo(() => {
     if (!createdOrder) return '';
@@ -362,40 +435,83 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     };
   }, [createdOrder, orderUpiUri]);
 
-  const handleCopyTargetUpi = () => {
-    navigator.clipboard.writeText(TARGET_UPI_ID);
-    setCopiedTargetUpi(true);
-    setTimeout(() => setCopiedTargetUpi(false), 2000);
-  };
-
-  // 5-Minute Countdown Timer for Dynamic UPI QR Code (300 seconds)
+  // Fixed 5-Minute Countdown Timer for Dynamic UPI QR Code (300 seconds from order creation)
   const QR_EXPIRY_SECONDS = 300;
+  const [orderClockOffsetMs, setOrderClockOffsetMs] = useState<number>(0);
   const [qrSecondsLeft, setQrSecondsLeft] = useState<number>(QR_EXPIRY_SECONDS);
-  const isQrExpired = qrSecondsLeft <= 0;
+  const expiredOrderTriggeredRef = useRef<string | null>(null);
+  const isOrderFailed = createdOrder?.status === 'failed' || createdOrder?.status === 'rejected' || createdOrder?.status === 'cancelled';
+  const isQrExpired = qrSecondsLeft <= 0 || isOrderFailed;
 
   useEffect(() => {
     if (!createdOrder) {
       setQrSecondsLeft(QR_EXPIRY_SECONDS);
+      expiredOrderTriggeredRef.current = null;
       return;
     }
 
-    setQrSecondsLeft(QR_EXPIRY_SECONDS);
+    const getRemainingSeconds = () => {
+      if (
+        createdOrder.status === 'failed' ||
+        createdOrder.status === 'rejected' ||
+        createdOrder.status === 'cancelled'
+      ) {
+        return 0;
+      }
+      const endMs = createdOrder.expiresAt
+        ? new Date(createdOrder.expiresAt).getTime()
+        : new Date(createdOrder.createdAt).getTime() + QR_EXPIRY_SECONDS * 1000;
+      const adjustedNowMs = Date.now() - orderClockOffsetMs;
+      return Math.max(0, Math.ceil((endMs - adjustedNowMs) / 1000));
+    };
+
+    const triggerAutoFail = () => {
+      if (
+        createdOrder.status === 'pending' &&
+        !createdOrder.utrNumber &&
+        !createdOrder.paymentReference &&
+        expiredOrderTriggeredRef.current !== createdOrder.id
+      ) {
+        expiredOrderTriggeredRef.current = createdOrder.id;
+        rushApi
+          .expireBuyOrder(createdOrder.id)
+          .then((res) => {
+            if (res?.order) {
+              setCreatedOrder(res.order);
+              syncOrderToFirestore(res.order).catch(() => {});
+            }
+            onRefreshData();
+          })
+          .catch(() => {
+            onRefreshData();
+          });
+      }
+    };
+
+    const initialLeft = getRemainingSeconds();
+    setQrSecondsLeft(initialLeft);
+    if (initialLeft <= 0) {
+      triggerAutoFail();
+      return;
+    }
 
     const intervalId = setInterval(() => {
-      setQrSecondsLeft((prev) => {
-        if (prev <= 1) {
-          clearInterval(intervalId);
-          return 0;
-        }
-        return prev - 1;
-      });
+      const left = getRemainingSeconds();
+      setQrSecondsLeft(left);
+      if (left <= 0) {
+        clearInterval(intervalId);
+        triggerAutoFail();
+      }
     }, 1000);
 
     return () => clearInterval(intervalId);
-  }, [createdOrder?.id]);
+  }, [createdOrder?.id, createdOrder?.status, createdOrder?.expiresAt, createdOrder?.createdAt, orderClockOffsetMs]);
 
-  const handleRegenerateQr = () => {
-    setQrSecondsLeft(QR_EXPIRY_SECONDS);
+  const handleOpenFailHistory = () => {
+    setCreatedOrder(null);
+    setBuyHistoryFilter('Failed');
+    setIsBuyHistoryOpen(true);
+    onRefreshData();
   };
 
   const formatQrTimer = (secs: number) => {
@@ -404,14 +520,32 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
-  // 1st Deposit Reward Claim State (₹150 Bonus)
+  // 1st Deposit Reward Claim State (₹150 Bonus) - backed by server ledger
+  const hasServerFirstDepositClaim = useMemo(
+    () => recentLedger.some((l) => l.entryType === 'FIRST_DEPOSIT_REWARD'),
+    [recentLedger]
+  );
+
   const [firstDepositClaimed, setFirstDepositClaimed] = useState<boolean>(() => {
+    if (recentLedger.some((l) => l.entryType === 'FIRST_DEPOSIT_REWARD')) return true;
     try {
       return localStorage.getItem(`rush_claim_first_deposit_${profile.id}`) === 'true';
     } catch {
       return false;
     }
   });
+
+  useEffect(() => {
+    if (hasServerFirstDepositClaim) {
+      setFirstDepositClaimed(true);
+      try {
+        localStorage.setItem(`rush_claim_first_deposit_${profile.id}`, 'true');
+      } catch {
+        // ignore
+      }
+    }
+  }, [hasServerFirstDepositClaim, profile.id]);
+
   const [isClaimingDeposit, setIsClaimingDeposit] = useState(false);
 
   // Check if user has made at least one deposit/buy
@@ -453,7 +587,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   const totalEarnedInr = (wallet.totalEarnedPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
 
   // Handle Buy & Open Dynamic QR Directly
-  const triggerBuyOrder = async (targetAmount?: number) => {
+  const triggerBuyOrder = async (targetAmount?: number, planLevel?: string) => {
     setActionError(null);
     setActionSuccess(null);
     setIsSubmittingBuy(true);
@@ -469,9 +603,18 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
       // 1. Create order record on server
       const res = await rushApi.createBuyOrder({
         amountInr: numAmount,
-        paymentMethod: 'upi_qr'
+        paymentMethod: 'upi_qr',
+        planLevel: planLevel || buySelectedLevel
       });
+      if (res.serverNow) {
+        setOrderClockOffsetMs(Date.now() - new Date(res.serverNow).getTime());
+      } else {
+        setOrderClockOffsetMs(0);
+      }
+      expiredOrderTriggeredRef.current = null;
       setCreatedOrder(res.order);
+      syncOrderToFirestore(res.order).catch(() => {});
+      onRefreshData();
       setActionSuccess(`Order ${res.order.id} for ₹${numAmount} initiated! Scan QR code to complete payment.`);
     } catch (err: any) {
       setActionError(err.message || 'Failed to place buy order');
@@ -483,13 +626,20 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   const handleConfirmUtr = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!createdOrder) return;
+    if (isQrExpired || createdOrder.status === 'failed') {
+      setActionError('5-minute timer expired. Order failed and moved to Fail History.');
+      return;
+    }
     setIsConfirmingUtr(true);
     setActionError(null);
 
     try {
-      await rushApi.confirmOrderPayment(createdOrder.id, {
+      const res = await rushApi.confirmOrderPayment(createdOrder.id, {
         paymentRef: utrInput.trim()
       });
+      if (res?.order) {
+        syncOrderToFirestore(res.order).catch(() => {});
+      }
       setActionSuccess(`UTR submitted successfully for Order ${createdOrder.id}! Your payment is now under admin verification. Balance will be credited once verified & approved by admin.`);
       setCreatedOrder(null);
       setUtrInput('');
@@ -515,7 +665,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
         setIsSubmittingWithdraw(false);
         return;
       }
-      await rushApi.createWithdrawal({
+      const res = await rushApi.createWithdrawal({
         unitsToSell: numUnits,
         payoutMethod: withdrawMethod,
         destinationAccount: {
@@ -526,6 +676,9 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
         },
         pin: withdrawPin
       });
+      if (res?.withdrawal) {
+        syncWithdrawalToFirestore(res.withdrawal).catch(() => {});
+      }
       setActionSuccess(`Withdrawal request submitted! Funds have been atomically reserved in review escrow.`);
       setWithdrawPin('');
       onRefreshData();
@@ -534,6 +687,133 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
       setActionError(err.message || 'Withdrawal request failed');
     } finally {
       setIsSubmittingWithdraw(false);
+    }
+  };
+
+  // Quick Request Withdrawal (Amount > 100 and < Available Balance, 7-min countdown in Record -> Fail)
+  const [requestingWalletId, setRequestingWalletId] = useState<string | null>(null);
+  const [withdrawalClockOffsetMs, setWithdrawalClockOffsetMs] = useState<number>(0);
+  const [withdrawalNowMs, setWithdrawalNowMs] = useState<number>(() => Date.now());
+  const expiredWithdrawalsTriggeredRef = useRef<Set<string>>(new Set());
+
+  const isRecordModalOpenRef = useRef(false);
+  const recordHistoryTabRef = useRef(recordHistoryTab);
+  useEffect(() => {
+    isRecordModalOpenRef.current = isRecordModalOpen;
+  }, [isRecordModalOpen]);
+  useEffect(() => {
+    recordHistoryTabRef.current = recordHistoryTab;
+  }, [recordHistoryTab]);
+
+  useEffect(() => {
+    const activeTimedWithdrawals = recentWithdrawals.filter(
+      (w) => w.status === 'pending' || w.status === 'under_review' || w.status === 'processing'
+    );
+
+    if (activeTimedWithdrawals.length === 0) return;
+
+    const checkAndTick = () => {
+      const adjustedNow = Date.now() - withdrawalClockOffsetMs;
+      setWithdrawalNowMs(adjustedNow);
+
+      for (const w of activeTimedWithdrawals) {
+        const expiresAtMs = w.expiresAt
+          ? new Date(w.expiresAt).getTime()
+          : w.createdAt
+          ? new Date(w.createdAt).getTime() + 7 * 60 * 1000
+          : NaN;
+        if (
+          Number.isFinite(expiresAtMs) &&
+          adjustedNow >= expiresAtMs &&
+          !expiredWithdrawalsTriggeredRef.current.has(w.id)
+        ) {
+          expiredWithdrawalsTriggeredRef.current.add(w.id);
+          rushApi
+            .expireWithdrawal(w.id)
+            .then((res) => {
+              if (!res?.failed) {
+                expiredWithdrawalsTriggeredRef.current.delete(w.id);
+                return;
+              }
+              if (res?.withdrawal) {
+                syncWithdrawalToFirestore(res.withdrawal).catch(() => {});
+              }
+              if (isRecordModalOpenRef.current && recordHistoryTabRef.current === 'Ongoing') {
+                setRecordHistoryTab('Failed');
+              }
+              setActionError(`Withdrawal ${w.id} was not approved within 7 minutes and moved to Failed.`);
+              onRefreshData();
+            })
+            .catch(() => {
+              expiredWithdrawalsTriggeredRef.current.delete(w.id);
+              onRefreshData();
+            });
+        }
+      }
+    };
+
+    checkAndTick();
+    const timer = setInterval(checkAndTick, 1000);
+    return () => clearInterval(timer);
+  }, [recentWithdrawals, withdrawalClockOffsetMs]);
+
+  // Keep Ongoing withdrawals synced with Admin Approve/Fail actions while Record is open
+  useEffect(() => {
+    if (!isRecordModalOpen) return;
+    const hasOngoing = recentWithdrawals.some(
+      (w) => w.status === 'pending' || w.status === 'under_review' || w.status === 'processing'
+    );
+    if (!hasOngoing) return;
+    const syncTimer = setInterval(() => {
+      onRefreshData();
+    }, 5000);
+    return () => clearInterval(syncTimer);
+  }, [isRecordModalOpen, recentWithdrawals]);
+
+  const handleRequestWalletWithdrawal = async (w: RegisteredWallet) => {
+    setActionError(null);
+    setActionSuccess(null);
+
+    if (wallet.availablePaise <= 10001) {
+      setActionError('Insufficient balance! Account balance must be above ₹100 to send a withdrawal request.');
+      return;
+    }
+
+    const availableInr = wallet.availablePaise / 100;
+    const maxInt = Math.ceil(availableInr) - 1; // strictly < availableInr
+    const amountInr =
+      maxInt >= 101
+        ? Math.floor(Math.random() * (maxInt - 101 + 1)) + 101
+        : Number((Math.floor((10000 + wallet.availablePaise) / 2) / 100).toFixed(2));
+
+    setRequestingWalletId(w.id);
+    try {
+      const res = await rushApi.createQuickWithdrawalRequest({
+        amountInr,
+        payoutMethod: w.type === 'bank' ? 'bank_neft' : 'upi',
+        destinationAccount: {
+          upiId: w.type === 'upi' ? w.accountIdentifier : undefined,
+          accountHolderName: w.holderName || profile.fullName,
+          accountNumber: w.type === 'bank' ? w.accountIdentifier : undefined,
+          ifscCode: w.ifsc
+        }
+      });
+
+      if (res.serverNow) {
+        setWithdrawalClockOffsetMs(Date.now() - new Date(res.serverNow).getTime());
+      } else {
+        setWithdrawalClockOffsetMs(0);
+      }
+      setWithdrawalNowMs(Date.now());
+      syncWithdrawalToFirestore(res.withdrawal).catch(() => {});
+      onRefreshData();
+      setRecordHistoryTab('Ongoing');
+      setIsRecordModalOpen(true);
+      setActionSuccess(`Withdrawal request for ₹${amountInr.toLocaleString('en-IN')} sent to Admin for approval (7-min timer active).`);
+    } catch (err: any) {
+      setActionError(err.message || 'Failed to create withdrawal request');
+    } finally {
+      setRequestingWalletId(null);
     }
   };
 
@@ -574,12 +854,16 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
       setUpiId(newWallet.accountIdentifier);
       setWithdrawMethod('upi');
 
-      // Permanently store in backend database
+      // Permanently store in backend database & Firestore
       try {
-        await rushApi.saveWalletSettings({
+        const res = await rushApi.saveWalletSettings({
           upiId: newWallet.accountIdentifier,
-          upiHolderName: newWallet.holderName
+          upiHolderName: newWallet.holderName,
+          savedWallets: updated
         });
+        if (res?.profile) {
+          syncUserToFirestore({ profile: res.profile, wallet }).catch(() => {});
+        }
         onRefreshData();
       } catch (saveErr) {
         console.warn('API save note:', saveErr);
@@ -611,16 +895,20 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
       setIfscCode(newWallet.ifsc || '');
       setWithdrawMethod('bank_neft');
 
-      // Permanently store in backend database
+      // Permanently store in backend database & Firestore
       try {
-        await rushApi.saveWalletSettings({
+        const res = await rushApi.saveWalletSettings({
           bankAccount: {
             accountNumber: newWallet.accountIdentifier,
             ifscCode: newWallet.ifsc || '',
             bankName: newWallet.bankName,
             holderName: newWallet.holderName
-          }
+          },
+          savedWallets: updated
         });
+        if (res?.profile) {
+          syncUserToFirestore({ profile: res.profile, wallet }).catch(() => {});
+        }
         onRefreshData();
       } catch (saveErr) {
         console.warn('API save note:', saveErr);
@@ -635,10 +923,26 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     setActionSuccess('Wallet & UPI ID permanently saved successfully!');
   };
 
-  const handleDeleteWallet = (walletId: string) => {
+  const handleDeleteWallet = async (walletId: string) => {
     const updated = savedWallets.filter((w) => w.id !== walletId);
     setSavedWallets(updated);
-    localStorage.setItem(`rush_wallets_${profile.id}`, JSON.stringify(updated));
+    try {
+      localStorage.setItem(`rush_wallets_${profile.id}`, JSON.stringify(updated));
+    } catch (err) {
+      console.error(err);
+    }
+    try {
+      const res = await rushApi.saveWalletSettings({
+        savedWallets: updated,
+        deleteWalletId: walletId
+      });
+      if (res?.profile) {
+        syncUserToFirestore({ profile: res.profile, wallet }).catch(() => {});
+      }
+      onRefreshData();
+    } catch (err) {
+      console.warn('Delete wallet server sync note:', err);
+    }
   };
 
   // Handle Set PIN
@@ -677,7 +981,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
 
     try {
       if (adminPasswordInput !== 'razypay@admin' && adminPasswordInput !== 'vipbhiya01') {
-        throw new Error('Incorrect Admin Password! Please use razypay@admin');
+        throw new Error('Incorrect Admin Password!');
       }
 
       await api.adminLogin('admin', adminPasswordInput.trim());
@@ -703,10 +1007,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
           <button
             type="button"
             onClick={() => setIsAdminPromptOpen(true)}
-            title="Admin Portal (Tap RP)"
-            className="w-9 h-9 rounded-xl bg-blue-600 hover:bg-blue-500 active:scale-95 flex items-center justify-center text-white shadow-md shadow-blue-600/30 font-black cursor-pointer transition-all border border-blue-400/30"
+            title="RAZY PAY"
+            className="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-500 via-orange-600 to-rose-600 hover:from-amber-400 hover:via-orange-500 hover:to-rose-500 active:scale-95 flex items-center justify-center text-white shadow-lg shadow-orange-600/35 cursor-pointer transition-all border border-amber-300/40"
           >
-            RP
+            <Flame className="w-5 h-5 text-yellow-200 fill-yellow-300 shrink-0 drop-shadow-[0_0_6px_rgba(253,224,71,0.75)]" />
           </button>
           <div>
             <h1 className="font-black text-base text-white tracking-tight leading-tight">
@@ -715,16 +1019,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onRefreshData}
-            title="Sync Ledger"
-            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors cursor-pointer"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
-        </div>
       </header>
 
       {/* Main Container */}
@@ -754,38 +1048,52 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
           </div>
         )}
 
-        {/* Financial Stat Cards - Only displayed in HOME tab */}
+        {/* Financial Stat Cards & 2x2 Home Feature Grid - Only displayed in HOME tab */}
         {activeTab === 'home' && (
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
-            {/* Card 1: Available Balance */}
-            <div className="col-span-2 sm:col-span-1 p-5 rounded-3xl bg-gradient-to-br from-blue-900/60 to-slate-900 border border-blue-500/30 shadow-xl space-y-1">
-              <span className="text-[10px] font-black uppercase tracking-wider text-blue-300 block">Available Balance</span>
-              <div className="text-2xl sm:text-3xl font-black text-white font-mono">₹{availableInr}</div>
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+              {/* Card 1: Available Balance */}
+              <div className="col-span-2 sm:col-span-1 p-5 rounded-3xl bg-gradient-to-br from-blue-900/60 to-slate-900 border border-blue-500/30 shadow-xl space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-blue-300 block">Available Balance</span>
+                <div className="text-2xl sm:text-3xl font-black text-white font-mono">₹{availableInr}</div>
+              </div>
+
+              {/* Card 2: In Review / Escrow */}
+              <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-amber-400 block">In Review / Escrow</span>
+                <div className="text-xl sm:text-2xl font-black text-amber-300 font-mono">₹{inReviewInr}</div>
+              </div>
+
+              {/* Card 3: Total Deposits */}
+              <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Total Deposited</span>
+                <div className="text-xl sm:text-2xl font-black text-emerald-400 font-mono">₹{totalDepositedInr}</div>
+              </div>
+
+              {/* Card 4: Total Withdrawals */}
+              <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Total Withdrawn</span>
+                <div className="text-xl sm:text-2xl font-black text-slate-300 font-mono">₹{totalWithdrawnInr}</div>
+              </div>
+
+              {/* Card 5: Referral Earnings */}
+              <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-purple-400 block">Total Earned</span>
+                <div className="text-xl sm:text-2xl font-black text-purple-300 font-mono">₹{totalEarnedInr}</div>
+              </div>
             </div>
 
-            {/* Card 2: In Review / Escrow */}
-            <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-1">
-              <span className="text-[10px] font-black uppercase tracking-wider text-amber-400 block">In Review / Escrow</span>
-              <div className="text-xl sm:text-2xl font-black text-amber-300 font-mono">₹{inReviewInr}</div>
-            </div>
-
-            {/* Card 3: Total Deposits */}
-            <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-1">
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Total Deposited</span>
-              <div className="text-xl sm:text-2xl font-black text-emerald-400 font-mono">₹{totalDepositedInr}</div>
-            </div>
-
-            {/* Card 4: Total Withdrawals */}
-            <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-1">
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Total Withdrawn</span>
-              <div className="text-xl sm:text-2xl font-black text-slate-300 font-mono">₹{totalWithdrawnInr}</div>
-            </div>
-
-            {/* Card 5: Referral Earnings */}
-            <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-1">
-              <span className="text-[10px] font-black uppercase tracking-wider text-purple-400 block">Total Earned</span>
-              <div className="text-xl sm:text-2xl font-black text-purple-300 font-mono">₹{totalEarnedInr}</div>
-            </div>
+            <HomeFeatureGrid
+              userId={profile.id}
+              taskProgress={taskProgress}
+              orderRewards={orderRewards}
+              dailyLogin={dailyLogin}
+              unifiedOrders={unifiedOrders}
+              onRefreshData={onRefreshData}
+              onSuccessMessage={(msg) => setActionSuccess(msg)}
+              onErrorMessage={(msg) => setActionError(msg)}
+              onNavigateToBuy={() => setActiveTab('buy')}
+            />
           </div>
         )}
 
@@ -851,7 +1159,27 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
 
             {/* Dynamic Level Random Plans Generator Section (L1: ₹101-₹499, L2: ₹501-₹999) */}
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
-              <div className="flex items-center justify-end pb-3 border-b border-slate-800">
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
+                {/* History Button on Left Side */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRefreshData();
+                    setBuyHistoryFilter('All');
+                    setIsBuyHistoryOpen(true);
+                  }}
+                  title="View Buy RP Order History"
+                  className="px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all shadow-sm cursor-pointer active:scale-95 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700/70"
+                >
+                  <History className="w-3.5 h-3.5 text-blue-400" />
+                  <span>History</span>
+                  {recentOrders.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-blue-500/20 text-blue-300 font-mono text-[10px] leading-none">
+                      {recentOrders.length}
+                    </span>
+                  )}
+                </button>
+
                 {/* Refresh Button: 2 sec loading with money icon */}
                 <button
                   type="button"
@@ -945,7 +1273,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                               e.stopPropagation();
                               setBuyAmountInr(plan.amount);
                               setSelectedPlanId(plan.id);
-                              triggerBuyOrder(plan.amount);
+                              triggerBuyOrder(plan.amount, plan.level);
                             }}
                             disabled={isSubmittingBuy}
                             className={`px-4 py-2 rounded-2xl text-xs font-black transition-all cursor-pointer shadow-lg backdrop-blur-md active:scale-95 flex items-center gap-1.5 border ${
@@ -1038,7 +1366,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     <div className="text-right px-3.5 py-2 rounded-2xl bg-white/[0.04] backdrop-blur-md border border-white/10">
                       <span className="text-[9px] text-slate-300 uppercase font-black tracking-widest block">Wallet Credits (+6%)</span>
                       <span className="font-mono font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-300 to-indigo-200 text-base">
-                        {((createdOrder.inrAmountPaise / 100) * 1.06).toFixed(2)} RP
+                        {(createdOrder.unitsEstimated || (createdOrder.netAmountPaise || Math.round(createdOrder.inrAmountPaise * 1.06)) / 100).toFixed(2)} RP
                       </span>
                     </div>
                   </div>
@@ -1069,19 +1397,19 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         <div>
                           <div className="flex items-center gap-2">
                             <span className="text-xs sm:text-sm font-black text-white tracking-wide block">
-                              {isQrExpired ? 'QR Code Expired' : 'QR Payment Window'}
+                              {isQrExpired ? 'Order Failed (Timed Out)' : 'QR Payment Window'}
                             </span>
                             {isQrExpired && (
                               <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                                Timed Out
+                                Failed
                               </span>
                             )}
                           </div>
-                          <span className="text-[10px] text-slate-400 block mt-0.5">
-                            {isQrExpired
-                              ? '5-minute security timer expired. Please regenerate QR code.'
-                              : 'Complete UPI scan and payment before timer reaches 00:00.'}
-                          </span>
+                          {isQrExpired && (
+                            <span className="text-[10px] text-slate-400 block mt-0.5">
+                              UTR was not submitted within 5 minutes. Moved to Fail History.
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -1098,20 +1426,22 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                           >
                             {formatQrTimer(qrSecondsLeft)}
                           </span>
-                          <span className="text-[9px] uppercase tracking-wider text-slate-400 font-bold block mt-1">
-                            {isQrExpired ? 'EXPIRED' : 'COUNTDOWN'}
-                          </span>
+                          {isQrExpired && (
+                            <span className="text-[9px] uppercase tracking-wider text-slate-400 font-bold block mt-1">
+                              FAILED
+                            </span>
+                          )}
                         </div>
 
                         {isQrExpired && (
                           <button
                             type="button"
-                            onClick={handleRegenerateQr}
-                            className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition-all shadow-md flex items-center gap-1.5 cursor-pointer active:scale-95 shrink-0"
-                            title="Regenerate 5-Minute Timer"
+                            onClick={handleOpenFailHistory}
+                            className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold transition-all shadow-md flex items-center gap-1.5 cursor-pointer active:scale-95 shrink-0"
+                            title="View Fail History"
                           >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">Refresh</span>
+                            <History className="w-3.5 h-3.5" />
+                            <span>Fail History</span>
                           </button>
                         )}
                       </div>
@@ -1144,32 +1474,12 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                           <QrCode className="w-4 h-4" />
                         </div>
                         <div className="text-left">
-                          <h4 className="font-bold text-xs sm:text-sm text-white">Dynamic UPI QR Code</h4>
+                          <h4 className="font-bold text-xs sm:text-sm text-white">QR</h4>
                         </div>
                       </div>
                       <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono text-xs font-black">
                         ₹{(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')}
                       </span>
-                    </div>
-
-                    {/* Pay to UPI ID Box with 1-Click Copy */}
-                    <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2 text-left">
-                      <div className="min-w-0 pl-1">
-                        <span className="text-[9px] uppercase tracking-wider text-slate-400 block font-bold">
-                          Official UPI ID
-                        </span>
-                        <span className="font-mono text-xs sm:text-sm font-bold text-amber-300 truncate block">
-                          razypy@ptyes
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleCopyTargetUpi}
-                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 shrink-0 border border-slate-700"
-                      >
-                        {copiedTargetUpi ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{copiedTargetUpi ? 'Copied' : 'Copy'}</span>
-                      </button>
                     </div>
 
                     {/* High-Contrast Crisp QR Code Container with 5-Min Expiration Overlay */}
@@ -1188,25 +1498,25 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         </div>
                       )}
 
-                      {/* Expiration Overlay when 5-min timer reaches 0 */}
+                      {/* Expiration Overlay when fixed 5-min timer reaches 0 */}
                       {isQrExpired && (
-                        <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-sm flex flex-col items-center justify-center p-4 text-center animate-in fade-in duration-200">
+                        <div className="absolute inset-0 bg-slate-950/92 backdrop-blur-sm flex flex-col items-center justify-center p-4 text-center animate-in fade-in duration-200">
                           <div className="w-10 h-10 rounded-2xl bg-rose-500/20 border border-rose-500/40 text-rose-400 flex items-center justify-center mb-2 shadow-inner">
                             <AlertCircle className="w-5 h-5" />
                           </div>
-                          <span className="text-white font-black text-xs uppercase tracking-wider block">
-                            QR Code Expired
+                          <span className="text-rose-400 font-black text-xs uppercase tracking-wider block">
+                            Order Failed
                           </span>
-                          <span className="text-slate-400 text-[10px] mt-1 leading-tight block">
-                            5-minute payment window has ended
+                          <span className="text-slate-300 text-[10px] mt-1 leading-tight block">
+                            UTR not submitted in 5 minutes
                           </span>
                           <button
                             type="button"
-                            onClick={handleRegenerateQr}
-                            className="mt-3 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-lg active:scale-95 transition-all"
+                            onClick={handleOpenFailHistory}
+                            className="mt-3 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-lg active:scale-95 transition-all"
                           >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            <span>Regenerate QR</span>
+                            <History className="w-3.5 h-3.5" />
+                            <span>View Fail History</span>
                           </button>
                         </div>
                       )}
@@ -1222,26 +1532,21 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     {isQrExpired ? (
                       <button
                         type="button"
-                        onClick={handleRegenerateQr}
+                        onClick={() => setCreatedOrder(null)}
                         className="w-full py-3.5 px-4 rounded-2xl bg-slate-800 hover:bg-slate-700 text-rose-300 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer border border-rose-500/30"
                       >
-                        <RefreshCw className="w-4 h-4 text-rose-400" />
-                        <span>QR Expired — Tap to Regenerate (5 Min)</span>
+                        <AlertCircle className="w-4 h-4 text-rose-400" />
+                        <span>Order Failed — Close &amp; Create New Order</span>
                       </button>
                     ) : (
-                      <a
-                        href={orderUpiUri}
-                        className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-emerald-600 via-teal-600 to-blue-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-xs uppercase tracking-wider shadow-lg shadow-emerald-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98"
-                      >
-                        <QrCode className="w-4 h-4" />
-                        <span>Pay ₹{(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')} in Any UPI App</span>
-                        <ArrowUpRight className="w-4 h-4 ml-1" />
-                      </a>
+                      <div className="w-full py-2 px-4 text-center text-slate-300 font-bold text-xs tracking-wide select-none pointer-events-none">
+                        Pay ₹{(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')} in Any UPI App
+                      </div>
                     )}
 
-                    {/* Supported UPI App Icons */}
+                    {/* QR Payment Instruction Label */}
                     <div className="flex items-center justify-center gap-2 pt-1 text-[10px] text-slate-400">
-                      <span className="px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 font-semibold text-slate-300">Google Pay</span>
+                      <span className="px-2.5 py-0.5 rounded-lg bg-slate-800 border border-slate-700 font-semibold text-slate-300">Scan QR and Pay</span>
                     </div>
                   </div>
 
@@ -1249,30 +1554,38 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                   <form onSubmit={handleConfirmUtr} className="p-5 rounded-3xl bg-slate-900 border border-slate-800 space-y-3.5 shadow-xl">
                     <div className="flex items-center justify-between">
                       <label className="text-slate-200 font-bold block text-xs">Submit 12-Digit Transaction UTR</label>
-                      <span className="text-[10px] text-amber-400 font-mono font-bold bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-full">
-                        Admin Verification
-                      </span>
+                      {/* Admin Verification text hidden per user request */}
                     </div>
                     <input
                       type="text"
                       required
+                      disabled={isQrExpired}
                       maxLength={16}
                       value={utrInput}
                       onChange={(e) => setUtrInput(e.target.value)}
-                      placeholder="Enter 12-digit UPI UTR number"
-                      className="w-full px-4 py-3 rounded-2xl bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
+                      placeholder={isQrExpired ? 'Order failed — 5 min window ended' : 'Enter 12-digit UPI UTR number'}
+                      className="w-full px-4 py-3 rounded-2xl bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-blue-500 disabled:opacity-50 disabled:cursor-not-allowed"
                     />
 
-                    <button
-                      type="submit"
-                      disabled={isConfirmingUtr}
-                      className="w-full py-4 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs uppercase tracking-wider shadow-lg shadow-emerald-600/25 cursor-pointer flex items-center justify-center gap-2 transition-all active:scale-98"
-                    >
-                      {isConfirmingUtr ? <RefreshCw className="w-4 h-4 animate-spin" /> : <span>Verify UTR & Complete Order</span>}
-                    </button>
-                    <p className="text-[10px] text-slate-400 text-center leading-relaxed pt-0.5">
-                      Submitting your UTR sends the order for admin verification. Balance will be credited upon admin approval.
-                    </p>
+                    {isQrExpired ? (
+                      <button
+                        type="button"
+                        onClick={handleOpenFailHistory}
+                        className="w-full py-4 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white font-black text-xs uppercase tracking-wider shadow-lg shadow-rose-600/25 cursor-pointer flex items-center justify-center gap-2 transition-all active:scale-98"
+                      >
+                        <History className="w-4 h-4" />
+                        <span>Order Failed — Open Fail History</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={isConfirmingUtr}
+                        className="w-full py-4 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs uppercase tracking-wider shadow-lg shadow-emerald-600/25 cursor-pointer flex items-center justify-center gap-2 transition-all active:scale-98"
+                      >
+                        {isConfirmingUtr ? <RefreshCw className="w-4 h-4 animate-spin" /> : <span>Verify UTR & Complete Order</span>}
+                      </button>
+                    )}
+                    {/* UTR submission note hidden per user request */}
                   </form>
 
                   {/* Customer Service & Telegram Support Section */}
@@ -1284,7 +1597,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         </div>
                         <div>
                           <span className="text-xs font-black text-white block tracking-wide">Customer Service</span>
-                          <span className="text-[10px] text-slate-400">Payment stuck or UTR issue? We are here 24/7</span>
                         </div>
                       </div>
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-[10px] font-bold">
@@ -1346,6 +1658,201 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Buy RP Order History Modal */}
+            {isBuyHistoryOpen && (
+              <div className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col animate-in fade-in duration-200">
+                {/* Full Screen Header */}
+                <div className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-4 sm:px-6 py-4 flex items-center justify-between shadow-lg">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-blue-500/15 border border-blue-500/30 text-blue-400 flex items-center justify-center shadow-md shadow-blue-500/10">
+                      <History className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
+                        Buy RP History
+                      </h3>
+                      <p className="text-[11px] text-blue-400 font-medium">
+                        Your deposit &amp; Buy RP orders ({recentOrders.length})
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsBuyHistoryOpen(false)}
+                    className="p-2.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-2xl transition-all cursor-pointer border border-slate-800"
+                    title="Close"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                {/* Full Screen Scrollable Body */}
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 max-w-2xl mx-auto w-full space-y-4 text-xs">
+                  {/* Status Filter Tabs (Includes Fail History) */}
+                  {(() => {
+                    const normalized = recentOrders.map((o) => {
+                      const expiresAtMs = o.expiresAt
+                        ? new Date(o.expiresAt).getTime()
+                        : new Date(o.createdAt).getTime() + 5 * 60 * 1000;
+                      const isTimedOutPending =
+                        o.status === 'pending' &&
+                        !o.utrNumber &&
+                        !o.paymentReference &&
+                        Date.now() >= expiresAtMs;
+                      const effectiveStatus = isTimedOutPending ? 'failed' : o.status;
+                      return { order: o, effectiveStatus, isTimedOutPending };
+                    });
+                    const counts = {
+                      All: normalized.length,
+                      Pending: normalized.filter((x) => x.effectiveStatus === 'pending' || x.effectiveStatus === 'under_review').length,
+                      Completed: normalized.filter((x) => x.effectiveStatus === 'approved').length,
+                      Failed: normalized.filter((x) => x.effectiveStatus === 'failed' || x.effectiveStatus === 'rejected' || x.effectiveStatus === 'cancelled').length
+                    };
+                    const visible = normalized.filter((x) => {
+                      if (buyHistoryFilter === 'All') return true;
+                      if (buyHistoryFilter === 'Pending') return x.effectiveStatus === 'pending' || x.effectiveStatus === 'under_review';
+                      if (buyHistoryFilter === 'Completed') return x.effectiveStatus === 'approved';
+                      return x.effectiveStatus === 'failed' || x.effectiveStatus === 'rejected' || x.effectiveStatus === 'cancelled';
+                    });
+
+                    return (
+                      <>
+                        <div className="grid grid-cols-4 gap-2 bg-slate-900 p-1.5 rounded-2xl border border-slate-800">
+                          {(['All', 'Pending', 'Completed', 'Failed'] as const).map((tab) => {
+                            const active = buyHistoryFilter === tab;
+                            return (
+                              <button
+                                key={tab}
+                                type="button"
+                                onClick={() => setBuyHistoryFilter(tab)}
+                                className={`py-2 px-2 rounded-xl font-bold text-[11px] transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                                  active
+                                    ? tab === 'Failed'
+                                      ? 'bg-rose-600 text-white shadow-md'
+                                      : 'bg-blue-600 text-white shadow-md'
+                                    : 'text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                <span>{tab}</span>
+                                <span className="text-[9px] font-mono opacity-80">({counts[tab]})</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {visible.length === 0 ? (
+                          <div className="py-24 text-center text-slate-500 space-y-3">
+                            <div className="w-16 h-16 rounded-3xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto text-slate-600 shadow-inner">
+                              <Inbox className="w-8 h-8" />
+                            </div>
+                            <p className="font-bold text-sm text-slate-400">
+                              No {buyHistoryFilter === 'All' ? '' : `${buyHistoryFilter} `}Buy RP History Yet
+                            </p>
+                            {buyHistoryFilter === 'Failed' && (
+                              <p className="text-xs text-slate-500 max-w-xs mx-auto">
+                                Orders where UTR is not submitted within the 5-minute window appear here.
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          [...visible]
+                            .sort((a, b) => new Date(b.order.createdAt).getTime() - new Date(a.order.createdAt).getTime())
+                            .map(({ order: o, effectiveStatus }) => {
+                              const units = o.unitsEstimated || o.payUnits || Number(((o.netAmountPaise || o.inrAmountPaise) / 100).toFixed(2));
+                              const utr = o.utrNumber || o.paymentReference;
+                              const failReason = o.rejectedReason;
+                              return (
+                                <div
+                                  key={o.id}
+                                  className="p-4 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:border-slate-700 transition-colors"
+                                >
+                                  <div className="space-y-1 min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="font-mono font-black text-white text-xs block">
+                                        {o.id}
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700">
+                                        {(o.paymentMethod || 'upi_qr').replace('_', ' ')}
+                                      </span>
+                                    </div>
+                                    {utr && (
+                                      <span className="text-[11px] text-slate-300 font-medium block truncate">
+                                        UTR: <strong className="text-amber-300 font-mono">{utr}</strong>
+                                      </span>
+                                    )}
+                                    {effectiveStatus === 'rejected' && failReason && failReason !== 'UTR not submitted within 5 minutes' && (
+                                      <span className="text-[10px] text-rose-400 block">
+                                        Reason: {failReason}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
+                                    <div className="text-left sm:text-right">
+                                      <span className="font-mono font-black text-white block text-base">
+                                        ₹{(o.inrAmountPaise / 100).toLocaleString('en-IN')}
+                                      </span>
+                                      <span className="font-mono font-bold text-emerald-400 text-[11px] block">
+                                        +{units} RP
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                      <span
+                                        className={`inline-block text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${
+                                          effectiveStatus === 'approved'
+                                            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                                            : effectiveStatus === 'failed' || effectiveStatus === 'rejected' || effectiveStatus === 'cancelled'
+                                            ? 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+                                            : effectiveStatus === 'under_review'
+                                            ? 'bg-blue-500/10 text-blue-400 border-blue-500/20'
+                                            : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                                        }`}
+                                      >
+                                        {effectiveStatus === 'under_review'
+                                          ? 'Under Review'
+                                          : effectiveStatus === 'failed'
+                                          ? 'Failed'
+                                          : effectiveStatus}
+                                      </span>
+                                      {effectiveStatus === 'pending' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setIsBuyHistoryOpen(false);
+                                            setOrderClockOffsetMs(0);
+                                            setCreatedOrder(o);
+                                          }}
+                                          className="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-[10px] uppercase tracking-wider transition-all cursor-pointer active:scale-95"
+                                        >
+                                          Pay Now
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+
+                {/* Footer Return Button */}
+                <div className="p-4 bg-slate-900 border-t border-slate-800 shrink-0">
+                  <div className="max-w-2xl mx-auto">
+                    <button
+                      type="button"
+                      onClick={() => setIsBuyHistoryOpen(false)}
+                      className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider shadow-xl shadow-blue-600/30 transition-all cursor-pointer active:scale-98"
+                    >
+                      Back To Buy RP
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1360,7 +1867,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setIsRecordModalOpen(true)}
+                  onClick={() => {
+                    setRecordHistoryTab('Ongoing');
+                    setIsRecordModalOpen(true);
+                  }}
                   className="px-4 py-1.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs transition-all shadow-md shadow-blue-600/30 cursor-pointer flex items-center gap-1.5 active:scale-95"
                 >
                   <Clock className="w-3.5 h-3.5" />
@@ -1371,7 +1881,12 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               <div className="pt-4">
                 <span className="text-xs text-slate-400 font-medium block">Amount of receipt</span>
                 <div className="text-2xl sm:text-3xl font-black text-white font-mono mt-0.5">
-                  ₹0.00
+                  ₹
+                  {(
+                    recentWithdrawals
+                      .filter((r) => r.status === 'completed')
+                      .reduce((sum, r) => sum + (r.netAmountPaise || 0), 0) / 100
+                  ).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                 </div>
               </div>
             </div>
@@ -1390,9 +1905,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 </div>
                 {savedWallets.length > 0 && (
                   <div className="flex flex-col items-end gap-1">
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-full shadow-xs">
-                      30 min only
-                    </span>
                     <span className="text-[11px] font-bold text-blue-300 bg-blue-500/20 border border-blue-400/30 px-2.5 py-0.5 rounded-full shadow-xs">
                       {savedWallets.length} Linked
                     </span>
@@ -1480,21 +1992,24 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                             )}
                           </div>
                           <span className="font-mono text-xs text-blue-300 block truncate mt-0.5">{w.accountIdentifier}</span>
-                          <span className="text-[10px] text-slate-400 block truncate">{w.holderName} {w.ifsc ? `• ${w.ifsc}` : ''}</span>
+                          {w.ifsc && (
+                            <span className="text-[10px] text-slate-400 block truncate">{w.ifsc}</span>
+                          )}
                         </div>
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => {
-                            setWithdrawMethod('upi');
-                            setUpiId(w.accountIdentifier);
-                            setActionSuccess(`Selected ${w.accountIdentifier} for payout request.`);
-                          }}
-                          className="px-3.5 py-1.5 rounded-xl bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-bold transition-all border border-blue-400/30 shadow-sm cursor-pointer active:scale-95"
+                          onClick={() => handleRequestWalletWithdrawal(w)}
+                          disabled={requestingWalletId === w.id}
+                          className="px-3.5 py-1.5 rounded-xl bg-blue-600/80 hover:bg-blue-600 disabled:opacity-60 text-white text-xs font-bold transition-all border border-blue-400/30 shadow-sm cursor-pointer active:scale-95 flex items-center gap-1.5"
                         >
-                          Use
+                          {requestingWalletId === w.id ? (
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <span>Request</span>
+                          )}
                         </button>
                         <button
                           type="button"
@@ -1722,7 +2237,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
                         Receipt Records
                       </h3>
-                      <p className="text-[11px] text-blue-400 font-medium">All historical payout & withdrawal receipts</p>
                     </div>
                   </div>
                   <button
@@ -1736,59 +2250,143 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 </div>
 
                 {/* Full Screen Scrollable Body */}
-                <div className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 max-w-2xl mx-auto w-full space-y-3 text-xs">
-                  {recentWithdrawals.length === 0 ? (
-                    <div className="py-24 text-center text-slate-500 space-y-3">
-                      <div className="w-16 h-16 rounded-3xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto text-slate-600 shadow-inner">
-                        <Inbox className="w-8 h-8" />
-                      </div>
-                      <p className="font-bold text-sm text-slate-400">No Receipt Records Found</p>
-                      <p className="text-xs text-slate-500 max-w-xs mx-auto">
-                        Your successful and pending payout settlement records will be listed here.
-                      </p>
-                    </div>
-                  ) : (
-                    recentWithdrawals.map((r) => (
-                      <div
-                        key={r.id}
-                        className="p-4 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl flex items-center justify-between gap-3 hover:border-slate-700 transition-colors"
-                      >
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono font-black text-white text-xs block">
-                              ID: {r.id}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700">
-                              {r.payoutMethod.toUpperCase()}
-                            </span>
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 max-w-2xl mx-auto w-full space-y-4 text-xs">
+                  {(() => {
+                    const normalizedWithdrawals = recentWithdrawals.map((r) => {
+                      const expiresAtMs = r.expiresAt
+                        ? new Date(r.expiresAt).getTime()
+                        : r.createdAt
+                        ? new Date(r.createdAt).getTime() + 7 * 60 * 1000
+                        : null;
+                      const secsLeft =
+                        expiresAtMs !== null && Number.isFinite(expiresAtMs)
+                          ? Math.max(0, Math.ceil((expiresAtMs - withdrawalNowMs) / 1000))
+                          : null;
+                      const isTimedOutPending =
+                        secsLeft === 0 &&
+                        (r.status === 'pending' || r.status === 'under_review' || r.status === 'processing');
+                      const effectiveStatus = isTimedOutPending ? 'failed' : r.status;
+                      const showCountdown =
+                        secsLeft !== null &&
+                        secsLeft > 0 &&
+                        (effectiveStatus === 'pending' ||
+                          effectiveStatus === 'under_review' ||
+                          effectiveStatus === 'processing');
+
+                      const bucket: 'Ongoing' | 'Successful' | 'Failed' =
+                        effectiveStatus === 'completed'
+                          ? 'Successful'
+                          : effectiveStatus === 'failed' ||
+                            effectiveStatus === 'rejected' ||
+                            effectiveStatus === 'cancelled'
+                          ? 'Failed'
+                          : 'Ongoing';
+
+                      return {
+                        record: r,
+                        secsLeft,
+                        effectiveStatus,
+                        showCountdown,
+                        bucket
+                      };
+                    });
+
+                    const counts = {
+                      Ongoing: normalizedWithdrawals.filter((x) => x.bucket === 'Ongoing').length,
+                      Successful: normalizedWithdrawals.filter((x) => x.bucket === 'Successful').length,
+                      Failed: normalizedWithdrawals.filter((x) => x.bucket === 'Failed').length
+                    };
+
+                    const visibleWithdrawals = normalizedWithdrawals.filter(
+                      (x) => x.bucket === recordHistoryTab
+                    );
+
+                    return (
+                      <>
+                        {/* 3 History Tabs: 1. Ongoing, 2. Successful, 3. Failed */}
+                        <div className="grid grid-cols-3 gap-2 bg-slate-900 p-1.5 rounded-2xl border border-slate-800">
+                          {(['Ongoing', 'Successful', 'Failed'] as const).map((tab) => {
+                            const active = recordHistoryTab === tab;
+                            return (
+                              <button
+                                key={tab}
+                                type="button"
+                                onClick={() => setRecordHistoryTab(tab)}
+                                className={`py-2.5 px-2 rounded-xl font-bold text-[11px] transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                                  active
+                                    ? tab === 'Successful'
+                                      ? 'bg-emerald-600 text-white shadow-md'
+                                      : tab === 'Failed'
+                                      ? 'bg-rose-600 text-white shadow-md'
+                                      : 'bg-blue-600 text-white shadow-md'
+                                    : 'text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                <span>{tab}</span>
+                                <span className="text-[9px] font-mono opacity-85">({counts[tab]})</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {visibleWithdrawals.length === 0 ? (
+                          <div className="py-20 text-center text-slate-500 space-y-3">
+                            <div className="w-16 h-16 rounded-3xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto text-slate-600 shadow-inner">
+                              <Inbox className="w-8 h-8" />
+                            </div>
+                            <p className="font-bold text-sm text-slate-400">
+                              No {recordHistoryTab} Records Found
+                            </p>
                           </div>
-                          <span className="text-[10px] text-slate-400 block font-mono">
-                            {new Date(r.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
-                          </span>
-                          <span className="text-[11px] text-slate-300 font-medium block truncate">
-                            Account: <strong className="text-white font-mono">{r.destinationAccount?.upiId || r.destinationAccount?.accountNumber}</strong>
-                            {r.destinationAccount?.accountHolderName && ` (${r.destinationAccount.accountHolderName})`}
-                          </span>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <span className="font-mono font-black text-emerald-400 block text-base sm:text-lg">
-                            ₹{(r.netAmountPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                          </span>
-                          <span
-                            className={`inline-block text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full mt-1 border ${
-                              r.status === 'completed'
-                                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                                : r.status === 'rejected'
-                                ? 'bg-rose-500/10 text-rose-400 border-rose-500/20'
-                                : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                            }`}
-                          >
-                            {r.status}
-                          </span>
-                        </div>
-                      </div>
-                    ))
-                  )}
+                        ) : (
+                          <div className="space-y-3">
+                            {visibleWithdrawals.map(({ record: r, secsLeft, effectiveStatus, showCountdown }) => (
+                              <div
+                                key={r.id}
+                                className="p-4 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl flex items-center justify-between gap-3 hover:border-slate-700 transition-colors"
+                              >
+                                <div className="space-y-1 min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-mono font-black text-white text-xs block">
+                                      ID: {r.id}
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700">
+                                      {r.payoutMethod.toUpperCase()}
+                                    </span>
+                                  </div>
+                                  <span className="text-[11px] text-slate-300 font-medium block truncate">
+                                    Account: <strong className="text-white font-mono">{r.destinationAccount?.upiId || r.destinationAccount?.accountNumber}</strong>
+                                  </span>
+                                  {showCountdown && secsLeft !== null && (
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/30 text-blue-300 font-mono text-[11px] font-bold">
+                                      <Clock className="w-3 h-3 text-blue-400" />
+                                      <span>{formatQrTimer(secsLeft)}</span>
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-right shrink-0">
+                                  <span className="font-mono font-black text-emerald-400 block text-base sm:text-lg">
+                                    ₹{(r.netAmountPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                                  </span>
+                                  <span
+                                    className={`inline-block text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full mt-1 border ${
+                                      effectiveStatus === 'completed'
+                                        ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                                        : effectiveStatus === 'failed' || effectiveStatus === 'rejected' || effectiveStatus === 'cancelled'
+                                        ? 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+                                        : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                                    }`}
+                                  >
+                                    {effectiveStatus}
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Footer Return Button */}
@@ -1821,9 +2419,9 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     <th className="p-3">Reference / ID</th>
                     <th className="p-3">Type</th>
                     <th className="p-3">Description</th>
+                    <th className="p-3">Date &amp; Time</th>
                     <th className="p-3 text-right">Amount (₹)</th>
                     <th className="p-3 text-right">Balance After</th>
-                    <th className="p-3">Date (IST)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800">
@@ -1836,30 +2434,16 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         </span>
                       </td>
                       <td className="p-3 text-slate-200">
-                        {!(
-                          l.description?.includes('ORD-443873-9AFD') ||
-                          (l.description?.includes('Buy RP Order') && l.description?.includes('approved')) ||
-                          l.description?.includes('1st Deposit Starter Program Reward') ||
-                          l.description?.includes('FIRST_DEPOSIT_REWARD') ||
-                          l.description?.includes('₹150 Bonus') ||
-                          l.entryType === 'FIRST_DEPOSIT_REWARD'
-                        ) ? l.description : ''}
+                        {l.description || l.entryType}
+                      </td>
+                      <td className="p-3 text-slate-400 font-mono text-[10px] whitespace-nowrap">
+                        {l.createdAt ? new Date(l.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'}
                       </td>
                       <td className={`p-3 font-mono font-bold text-right ${l.amountPaise >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                         {l.amountPaise >= 0 ? '+' : ''}₹{(l.amountPaise / 100).toLocaleString('en-IN')}
                       </td>
                       <td className="p-3 font-mono text-right text-slate-300">
                         ₹{(l.balanceAfterPaise / 100).toLocaleString('en-IN')}
-                      </td>
-                      <td className="p-3 text-slate-500 font-mono text-[10px]">
-                        {!(
-                          l.description?.includes('ORD-443873-9AFD') ||
-                          (l.description?.includes('Buy RP Order') && l.description?.includes('approved')) ||
-                          l.description?.includes('1st Deposit Starter Program Reward') ||
-                          l.description?.includes('FIRST_DEPOSIT_REWARD') ||
-                          l.description?.includes('₹150 Bonus') ||
-                          l.entryType === 'FIRST_DEPOSIT_REWARD'
-                        ) ? new Date(l.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : ''}
                       </td>
                     </tr>
                   ))}
@@ -1923,9 +2507,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="font-black text-xl text-white">My Team & Referral Network</h3>
-                <p className="text-xs text-slate-400">
-                  Earn unlimited direct rewards & 3-level rebate commissions on your network activity.
-                </p>
               </div>
               <button
                 type="button"
@@ -1947,7 +2528,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                   <UserPlus className="w-5 h-5 text-indigo-400" />
                   <span>{teamStats?.totalInvites || 0}</span>
                 </div>
-                <span className="text-[10px] text-slate-400 block">Direct Level 1 Partners</span>
               </div>
 
               {/* Total Earn (Strictly Referral-Only Earnings) */}
@@ -1959,7 +2539,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                   <span>₹</span>
                   <span>{((teamStats?.totalEarnedPaise || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                 </div>
-                <span className="text-[10px] text-slate-400 block">Referral Bonus & Commissions Only</span>
               </div>
 
               {/* Per Referral Bonus */}
@@ -1981,14 +2560,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                   <Share2 className="w-4 h-4" />
                   <span className="text-xs font-black uppercase tracking-wider">Your Unique Referral Link</span>
                 </div>
-                <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full">
-                  Auto-Fill Enabled
-                </span>
               </div>
 
               {/* Live Working Link with Auto-Register Detection */}
               <div className="space-y-1.5">
-                <span className="text-[10px] uppercase font-bold text-slate-400 block">Direct Invite Link:</span>
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                   <div className="flex-1 px-4 py-3 rounded-2xl bg-slate-900 border border-slate-800 text-blue-300 font-mono text-xs truncate select-all">
                     {liveReferralLink}
@@ -2021,6 +2596,49 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 <span>{copiedRef ? 'Code Copied' : 'Copy Code'}</span>
               </button>
             </div>
+
+            {/* Referred Friends History */}
+            <div className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-black uppercase tracking-wider text-slate-300">
+                  Referral History ({teamStats?.referrals?.length || 0})
+                </span>
+              </div>
+              {!teamStats?.referrals || teamStats.referrals.length === 0 ? (
+                <p className="text-xs text-slate-500 py-2">
+                  No referrals yet. Share your link or invite code to earn ₹{(config.referralRewardPaise / 100).toLocaleString('en-IN')} per signup.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {teamStats.referrals.map((r: any) => (
+                    <div
+                      key={r.id}
+                      className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold text-white block truncate">
+                          {r.referredUserName || `Invitee ${(r.referredUserMobile || '').slice(-4)}`}
+                        </span>
+                        <span className="text-[10px] text-slate-400 font-mono block">
+                          {r.referredUserMobile ? `+91 ******${String(r.referredUserMobile).slice(-4)}` : r.referredUserId}
+                          {r.createdAt
+                            ? ` • ${new Date(r.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`
+                            : ''}
+                        </span>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="font-mono text-xs font-black text-emerald-400 block">
+                          +₹{((r.rewardPaise || 0) / 100).toLocaleString('en-IN')}
+                        </span>
+                        <span className="text-[9px] uppercase font-bold text-emerald-300/80">
+                          {r.status || 'credited'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -2040,9 +2658,16 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                   {/* Registered mobile number with show/hide icon */}
                   <div className="flex items-center gap-2 mt-0.5">
                     <span className="font-mono text-sm text-purple-200 tracking-wider">
-                      {showMobile
-                        ? `+${profile.mobile}`
-                        : `+${profile.mobile.slice(0, 2)}******${profile.mobile.slice(-2)}`}
+                      {(() => {
+                        const rawDigits = (profile.mobile || '').replace(/\D/g, '');
+                        const tenDigits =
+                          rawDigits.length > 10 && rawDigits.startsWith('91')
+                            ? rawDigits.slice(2)
+                            : rawDigits;
+                        return showMobile
+                          ? `+91 ${tenDigits}`
+                          : `+91 ${tenDigits.slice(0, 2)}******${tenDigits.slice(-2)}`;
+                      })()}
                     </span>
                     <button
                       type="button"
@@ -2104,7 +2729,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     <Users className="w-5 h-5 text-purple-200" />
                     <span className="font-black text-sm uppercase tracking-wider">My team</span>
                   </div>
-                  <p className="text-[11px] text-purple-100 font-medium">3-LEVEL Instant Rebate Network</p>
                 </div>
 
                 <button
@@ -2159,20 +2783,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 <ChevronRight className="w-4 h-4 text-slate-400" />
               </button>
 
-              {/* Common problem */}
-              <button
-                type="button"
-                onClick={() => setActiveProfileModal('faq')}
-                className="w-full p-4 flex items-center justify-between hover:bg-slate-50 rounded-2xl transition-colors cursor-pointer text-left"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
-                    <HelpCircle className="w-5 h-5" />
-                  </div>
-                  <span className="font-bold text-sm text-slate-800">Common problem</span>
-                </div>
-                <ChevronRight className="w-4 h-4 text-slate-400" />
-              </button>
+              {/* Common problem hidden per user request */}
 
               {/* Online service */}
               <button
@@ -2231,7 +2842,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
                         Newbie Rewards
                       </h3>
-                      <span className="text-[11px] text-amber-400 font-medium">Exclusive Starter Program</span>
                     </div>
                   </div>
                   <button
@@ -2256,9 +2866,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         <div>
                           <span className="font-black text-base sm:text-lg text-white block">
                             1st Deposit Reward
-                          </span>
-                          <span className="text-[11px] text-emerald-400 font-semibold">
-                            Special First Inflow Perk
                           </span>
                         </div>
                       </div>
@@ -2493,8 +3100,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     </button>
                   </div>
                   <div className="space-y-3 text-xs text-slate-600">
-                    <p>Connect with our official 24/7 support desk directly on Telegram:</p>
-                    
                     {/* Telegram Option 1: Live Support Agent */}
                     <a
                       href={config.telegramSupportUrl || 'https://t.me/RAZYPAYCUSTOMER'}
@@ -2602,24 +3207,20 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                             >
                               {l.amountPaise >= 0 ? '+' : '-'}
                             </div>
-                            <div className="min-w-0">
-                              {!(
-                                l.description?.includes('ORD-443873-9AFD') ||
-                                (l.description?.includes('Buy RP Order') && l.description?.includes('approved')) ||
-                                l.description?.includes('1st Deposit Starter Program Reward') ||
-                                l.description?.includes('FIRST_DEPOSIT_REWARD') ||
-                                l.description?.includes('₹150 Bonus') ||
-                                l.entryType === 'FIRST_DEPOSIT_REWARD'
-                              ) && (
-                                <>
-                                  <span className="font-bold text-xs text-white block truncate">
-                                    {l.description || l.entryType}
+                            <div className="min-w-0 flex-1">
+                              <span className="font-bold text-xs text-white block truncate">
+                                {l.description || l.entryType}
+                              </span>
+                              <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                                <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                                  {l.entryType}
+                                </span>
+                                {l.createdAt && (
+                                  <span className="text-[10px] text-slate-400 font-mono">
+                                    {new Date(l.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
                                   </span>
-                                  <span className="text-[10px] text-slate-500 font-mono block">
-                                    {new Date(l.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
-                                  </span>
-                                </>
-                              )}
+                                )}
+                              </div>
                             </div>
                           </div>
 
@@ -2713,8 +3314,8 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
           <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl text-slate-100 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-blue-600/20 text-blue-400 border border-blue-500/30 flex items-center justify-center font-black">
-                  RP
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-500/25 via-orange-600/25 to-rose-600/25 text-amber-300 border border-orange-500/40 flex items-center justify-center">
+                  <Flame className="w-5 h-5 text-amber-300 fill-orange-400 shrink-0" />
                 </div>
                 <div>
                   <h3 className="font-bold text-sm text-white">Admin Portal</h3>
@@ -2752,7 +3353,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     autoFocus
                     value={adminPasswordInput}
                     onChange={(e) => setAdminPasswordInput(e.target.value)}
-                    placeholder="Enter admin password (razypay@admin)"
+                    placeholder="Enter admin password"
                     className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 font-mono"
                   />
                 </div>

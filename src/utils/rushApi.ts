@@ -6,7 +6,13 @@ import {
   SellWithdrawRequest,
   LedgerEntry,
   ExchangeRateConfig,
-  RushPayPlatformConfig
+  RushPayPlatformConfig,
+  NotificationRecord,
+  TaskProgressStatus,
+  UnifiedOrderRecord,
+  OrderRewardsStatus,
+  DailyLoginStatus,
+  RegisteredSettlementWallet
 } from '../types/rushpay';
 
 const STORAGE_KEY = 'rps_token';
@@ -116,18 +122,90 @@ export const rushApi = {
     return res;
   },
 
-  async login(mobile: string, password: string, referralCode?: string) {
+  async requestServerCode(mobile: string) {
+    return this.request<{
+      success: boolean;
+      challengeId: string;
+      serverCode: string;
+      expiresInSeconds: number;
+    }>('/api/rush/auth/server-code', {
+      method: 'POST',
+      body: JSON.stringify({ mobile })
+    });
+  },
+
+  async verifyServerCode(mobile: string, challengeId: string, code: string) {
+    return this.request<{
+      success: boolean;
+      verificationToken: string;
+      expiresAt: number;
+    }>('/api/rush/auth/verify-server-code', {
+      method: 'POST',
+      body: JSON.stringify({ mobile, challengeId, code })
+    });
+  },
+
+  async checkMobileExists(mobile: string): Promise<boolean> {
+    try {
+      const cleanMobile = (mobile || '').replace(/\D/g, '');
+      if (cleanMobile.length < 10) return false;
+      const res = await this.request<{ success: boolean; exists: boolean }>(
+        `/api/rush/auth/exists/${encodeURIComponent(cleanMobile)}`
+      );
+      return Boolean(res.exists);
+    } catch {
+      return false;
+    }
+  },
+
+  async login(
+    mobile: string,
+    password: string,
+    referralCode?: string,
+    verificationToken?: string,
+    firestoreBackup?: any
+  ) {
     const res = await this.request<{
       success: boolean;
       user: UserProfile;
       token: string;
       isNewUser?: boolean;
+      syncVerifier?: { verifierSalt: string; verifierHash: string };
+      dashboardData?: any;
     }>('/api/rush/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ mobile, password, referralCode })
+      body: JSON.stringify({ mobile, password, referralCode, verificationToken, firestoreBackup })
     });
     this.setSession(res.token, res.user);
     return res;
+  },
+
+  async syncBackupFromFirestore(firestoreBackup: any): Promise<{
+    success: boolean;
+    mergedCount: number;
+    data: {
+      profile: UserProfile;
+      wallet: WalletBalances;
+      recentOrders: BuyOrder[];
+      recentWithdrawals: SellWithdrawRequest[];
+      recentLedger: LedgerEntry[];
+      orderRewards?: OrderRewardsStatus;
+      taskProgress?: TaskProgressStatus;
+      dailyLogin?: DailyLoginStatus;
+      unifiedOrders?: UnifiedOrderRecord[];
+      teamStats?: {
+        totalInvites: number;
+        totalEarnedPaise: number;
+        referrals: any[];
+      };
+      rates: ExchangeRateConfig;
+      config: RushPayPlatformConfig;
+    };
+  }> {
+    return this.request('/api/rush/user/sync-backup', {
+      method: 'POST',
+      body: JSON.stringify({ firestoreBackup })
+    });
   },
 
   async logout() {
@@ -148,6 +226,10 @@ export const rushApi = {
     recentOrders: BuyOrder[];
     recentWithdrawals: SellWithdrawRequest[];
     recentLedger: LedgerEntry[];
+    orderRewards?: OrderRewardsStatus;
+    taskProgress?: TaskProgressStatus;
+    dailyLogin?: DailyLoginStatus;
+    unifiedOrders?: UnifiedOrderRecord[];
     teamStats?: {
       totalInvites: number;
       totalEarnedPaise: number;
@@ -164,6 +246,10 @@ export const rushApi = {
         recentOrders: BuyOrder[];
         recentWithdrawals: SellWithdrawRequest[];
         recentLedger: LedgerEntry[];
+        orderRewards?: OrderRewardsStatus;
+        taskProgress?: TaskProgressStatus;
+        dailyLogin?: DailyLoginStatus;
+        unifiedOrders?: UnifiedOrderRecord[];
         teamStats?: {
           totalInvites: number;
           totalEarnedPaise: number;
@@ -184,7 +270,7 @@ export const rushApi = {
     });
   },
 
-  // Save Settlement Wallet / UPI ID Permanently
+  // Save Settlement Wallet / UPI ID / Multi-Wallet List Permanently
   async saveWalletSettings(params: {
     upiId?: string;
     upiHolderName?: string;
@@ -194,10 +280,18 @@ export const rushApi = {
       bankName?: string;
       holderName?: string;
     };
+    savedWallets?: RegisteredSettlementWallet[];
+    deleteWalletId?: string;
   }): Promise<{ success: boolean; message: string; profile: UserProfile }> {
     return this.request('/api/rush/user/wallet-settings', {
       method: 'POST',
       body: JSON.stringify(params)
+    });
+  },
+
+  async deleteSavedWallet(walletId: string): Promise<{ success: boolean; message: string; profile: UserProfile }> {
+    return this.request(`/api/rush/user/wallet-settings/${encodeURIComponent(walletId)}`, {
+      method: 'DELETE'
     });
   },
 
@@ -206,10 +300,17 @@ export const rushApi = {
     amountInr: number;
     paymentMethod: 'razorpay' | 'upi_qr' | 'bank_transfer' | 'manual_review';
     notes?: string;
-  }): Promise<{ success: boolean; order: BuyOrder; message: string }> {
+    planLevel?: string;
+  }): Promise<{ success: boolean; order: BuyOrder; message: string; serverNow?: string }> {
     return this.request('/api/rush/orders/buy', {
       method: 'POST',
       body: JSON.stringify(params)
+    });
+  },
+
+  async expireBuyOrder(orderId: string): Promise<{ success: boolean; order: BuyOrder; failed: boolean }> {
+    return this.request(`/api/rush/orders/${orderId}/expire`, {
+      method: 'POST'
     });
   },
 
@@ -242,11 +343,97 @@ export const rushApi = {
     });
   },
 
+  async createQuickWithdrawalRequest(params: {
+    amountInr: number;
+    payoutMethod: 'upi' | 'bank_neft' | 'imps';
+    destinationAccount: {
+      upiId?: string;
+      accountHolderName: string;
+      accountNumber?: string;
+      ifscCode?: string;
+      bankName?: string;
+    };
+  }): Promise<{ success: boolean; withdrawal: SellWithdrawRequest; serverNow?: string; message: string }> {
+    return this.request('/api/rush/withdrawals/quick-request', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  },
+
+  async expireWithdrawal(
+    withdrawalId: string
+  ): Promise<{ success: boolean; withdrawal: SellWithdrawRequest; failed: boolean }> {
+    return this.request(`/api/rush/withdrawals/${withdrawalId}/expire`, {
+      method: 'POST'
+    });
+  },
+
   // Claim 1st Deposit Bonus (₹150)
   async claimFirstDepositReward(): Promise<{ success: boolean; message: string; rewardPaise: number; newBalancePaise: number }> {
     return this.request('/api/rush/user/claim-first-deposit', {
       method: 'POST'
     });
+  },
+
+  // 7-Day Daily 10 Orders Task Progress & Claim (₹700 total, ₹100/day)
+  async getTaskProgress(): Promise<{ success: boolean; taskProgress: TaskProgressStatus }> {
+    return this.request('/api/rush/user/task');
+  },
+
+  async claimTaskReward(): Promise<{
+    success: boolean;
+    message: string;
+    rewardPaise: number;
+    newBalancePaise: number;
+    taskProgress: TaskProgressStatus;
+  }> {
+    return this.request('/api/rush/user/task/claim', {
+      method: 'POST'
+    });
+  },
+
+  // Order Completion Reward System (10/20/30/40/50 orders -> ₹10/₹20/₹30/₹40/₹100)
+  async getOrderRewards(): Promise<{ success: boolean; orderRewards: OrderRewardsStatus }> {
+    return this.request('/api/rush/user/order-rewards');
+  },
+
+  async claimOrderMilestoneReward(milestoneId: string): Promise<{
+    success: boolean;
+    message: string;
+    milestoneId: string;
+    rewardPaise: number;
+    rewardInr: number;
+    newBalancePaise: number;
+    orderRewards: OrderRewardsStatus;
+  }> {
+    return this.request('/api/rush/user/order-rewards/claim', {
+      method: 'POST',
+      body: JSON.stringify({ milestoneId })
+    });
+  },
+
+  // Daily Login Monthly Reward (₹10/day if >= 1 completed order today)
+  async getDailyLogin(): Promise<{ success: boolean; dailyLogin: DailyLoginStatus }> {
+    return this.request('/api/rush/user/daily-login');
+  },
+
+  async claimDailyLogin(): Promise<{
+    success: boolean;
+    message: string;
+    rewardPaise: number;
+    rewardInr: number;
+    dateKey: string;
+    newBalancePaise: number;
+    dailyLogin: DailyLoginStatus;
+  }> {
+    return this.request('/api/rush/user/daily-login/claim', {
+      method: 'POST'
+    });
+  },
+
+  // Unified Buy RP & Sell RP Order History
+  async getUserOrders(): Promise<{ success: boolean; orders: UnifiedOrderRecord[] }> {
+    return this.request('/api/rush/user/orders');
   },
   async getPublicInfo(): Promise<{
     rates: ExchangeRateConfig;
@@ -343,7 +530,7 @@ export const rushApi = {
   },
 
   async adjustUserWallet(adminToken: string, userId: string, deltaPaise: number, reason: string) {
-    return this.adminRequest<{ success: boolean; wallet: any; transactionId: string }>(`/api/rush/admin/users/${userId}/adjust-wallet`, adminToken, {
+    return this.adminRequest<{ success: boolean; wallet: any; transactionId: string; userSnapshot?: any }>(`/api/rush/admin/users/${userId}/adjust-wallet`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ deltaPaise, reason })
     });
@@ -354,7 +541,7 @@ export const rushApi = {
   },
 
   async approveBuyOrder(adminToken: string, orderId: string, utr?: string) {
-    return this.adminRequest<{ success: boolean; order: BuyOrder }>(`/api/rush/admin/buy-orders/${orderId}/approve`, adminToken, {
+    return this.adminRequest<{ success: boolean; order: BuyOrder; userSnapshot?: any }>(`/api/rush/admin/buy-orders/${orderId}/approve`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ utr })
     });
@@ -371,8 +558,8 @@ export const rushApi = {
     return this.adminRequest<{ success: boolean; withdrawals: SellWithdrawRequest[] }>('/api/rush/admin/sell-orders', adminToken);
   },
 
-  async processSellOrder(adminToken: string, withdrawalId: string, status: 'processing' | 'completed' | 'rejected', reason?: string, providerRef?: string) {
-    return this.adminRequest<{ success: boolean; withdrawal: SellWithdrawRequest }>(`/api/rush/admin/sell-orders/${withdrawalId}/process`, adminToken, {
+  async processSellOrder(adminToken: string, withdrawalId: string, status: 'processing' | 'completed' | 'failed' | 'rejected', reason?: string, providerRef?: string) {
+    return this.adminRequest<{ success: boolean; withdrawal: SellWithdrawRequest; userSnapshot?: any }>(`/api/rush/admin/sell-orders/${withdrawalId}/process`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ status, reason, providerRef })
     });

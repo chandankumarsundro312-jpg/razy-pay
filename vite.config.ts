@@ -12,10 +12,10 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // File watching ignores data and build directories to prevent unnecessary restarts.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {
+      // HMR and WS are disabled in AI Studio to prevent WebSocket connection errors in proxy/iframe environments.
+      hmr: false,
+      ws: false,
+      watch: {
         ignored: ['**/data/**', '**/dist/**', '**/*.log', '**/.git/**'],
       },
     },

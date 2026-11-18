@@ -108,22 +108,158 @@ export async function logAuditToFirestore(log: AdminAuditLog): Promise<void> {
 }
 
 // User Profiles & Wallets (Permanent Persistence)
-export async function syncUserToFirestore(userRecord: any): Promise<void> {
+export async function syncUserToFirestore(
+  userRecord: any,
+  extra?: { verifierSalt?: string; verifierHash?: string }
+): Promise<void> {
   try {
     if (!db || !userRecord || !userRecord.profile?.id) return;
     const userId = userRecord.profile.id;
-    await setDoc(
-      doc(db, 'users', userId),
-      {
-        id: userId,
-        profile: userRecord.profile,
-        wallet: userRecord.wallet,
-        updatedAt: new Date().toISOString()
-      },
-      { merge: true }
-    );
+    const cleanMobile = String(userRecord.profile.mobile || '').replace(/\D/g, '');
+    const payload: Record<string, any> = {
+      id: userId,
+      mobile: cleanMobile,
+      referralCode: userRecord.profile.referralCode || null,
+      referredBy: userRecord.profile.referredBy || null,
+      profile: userRecord.profile,
+      wallet: userRecord.wallet,
+      updatedAt: new Date().toISOString()
+    };
+    if (extra?.verifierSalt && extra?.verifierHash) {
+      payload.verifierSalt = extra.verifierSalt;
+      payload.verifierHash = extra.verifierHash;
+    }
+
+    await setDoc(doc(db, 'users', userId), payload, { merge: true });
+
+    if (cleanMobile.length >= 10) {
+      const credPayload: Record<string, any> = {
+        userId,
+        mobile: cleanMobile,
+        fullName: userRecord.profile.fullName || '',
+        referralCode: userRecord.profile.referralCode || '',
+        updatedAt: payload.updatedAt
+      };
+      if (extra?.verifierSalt && extra?.verifierHash) {
+        credPayload.verifierSalt = extra.verifierSalt;
+        credPayload.verifierHash = extra.verifierHash;
+      }
+      await setDoc(doc(db, 'user_credentials', cleanMobile), credPayload, { merge: true });
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${userRecord?.profile?.id}`);
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms = 3500): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore timeout')), ms))
+  ]);
+}
+
+async function safeGetDocs(q: any): Promise<any[]> {
+  try {
+    const snap: any = await withTimeout(getDocs(q), 3500);
+    return snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchFullUserBackupFromFirestore(userId: string, mobile?: string): Promise<any | null> {
+  try {
+    if (!db || !userId) return null;
+    const cleanMobile = (mobile || '').replace(/\D/g, '');
+
+    const [userSnap, orders, deposits, withdrawals, ledger, referrals, taskClaims, orderRewardClaims, dailyLoginClaims] =
+      await Promise.all([
+        withTimeout(getDoc(doc(db, 'users', userId)), 3500).catch(() => null),
+        safeGetDocs(query(collection(db, 'orders'), where('userId', '==', userId))),
+        safeGetDocs(query(collection(db, 'deposits'), where('userId', '==', userId))),
+        safeGetDocs(query(collection(db, 'withdrawals'), where('userId', '==', userId))),
+        safeGetDocs(query(collection(db, 'ledger'), where('userId', '==', userId))),
+        safeGetDocs(query(collection(db, 'referrals'), where('referrerUserId', '==', userId))),
+        safeGetDocs(collection(db, 'users', userId, 'taskClaims')),
+        safeGetDocs(collection(db, 'users', userId, 'orderRewardClaims')),
+        safeGetDocs(collection(db, 'users', userId, 'dailyLoginClaims'))
+      ]);
+
+    const txsById = await safeGetDocs(query(collection(db, 'transactions'), where('userId', '==', userId)));
+    const txsByMobile =
+      cleanMobile.length >= 10
+        ? await safeGetDocs(query(collection(db, 'transactions'), where('userMobile', '==', cleanMobile)))
+        : [];
+    const mergedTxsMap = new Map<string, any>();
+    [...txsById, ...txsByMobile].forEach((t) => {
+      if (t?.id) mergedTxsMap.set(t.id, t);
+    });
+
+    const userData = userSnap && (userSnap as any).exists() ? (userSnap as any).data() : null;
+    if (
+      !userData &&
+      orders.length === 0 &&
+      deposits.length === 0 &&
+      withdrawals.length === 0 &&
+      ledger.length === 0 &&
+      referrals.length === 0 &&
+      mergedTxsMap.size === 0
+    ) {
+      return null;
+    }
+
+    return {
+      user: userData,
+      orders,
+      deposits,
+      transactions: Array.from(mergedTxsMap.values()),
+      withdrawals,
+      ledger,
+      referrals,
+      taskClaims,
+      orderRewardClaims,
+      dailyLoginClaims
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchFullUserBackupFromFirestoreByMobile(mobile: string): Promise<any | null> {
+  try {
+    if (!db) return null;
+    const cleanMobile = (mobile || '').replace(/\D/g, '');
+    if (cleanMobile.length < 10) return null;
+
+    let targetUserId: string | null = null;
+    let credentialData: any = null;
+
+    const credSnap: any = await withTimeout(getDoc(doc(db, 'user_credentials', cleanMobile)), 3000).catch(() => null);
+    if (credSnap && credSnap.exists()) {
+      credentialData = credSnap.data();
+      if (credentialData?.userId) targetUserId = String(credentialData.userId);
+    }
+
+    if (!targetUserId) {
+      const [byTopMobile, byProfileMobile] = await Promise.all([
+        safeGetDocs(query(collection(db, 'users'), where('mobile', '==', cleanMobile))),
+        safeGetDocs(query(collection(db, 'users'), where('profile.mobile', '==', cleanMobile)))
+      ]);
+      const match = byTopMobile[0] || byProfileMobile[0];
+      if (match?.id || match?.profile?.id) {
+        targetUserId = String(match.profile?.id || match.id);
+      }
+    }
+
+    if (!targetUserId) return null;
+    const backup = await fetchFullUserBackupFromFirestore(targetUserId, cleanMobile);
+    if (!backup) return null;
+    if (credentialData) {
+      backup.credential = credentialData;
+    }
+    return backup;
+  } catch {
+    return null;
   }
 }
 
@@ -155,5 +291,158 @@ export async function syncLedgerToFirestore(ledgerEntry: any): Promise<void> {
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `ledger/${ledgerEntry?.id}`);
   }
+}
+
+// Admin Notices / Announcements Persistence
+export async function syncNoticeToFirestore(notice: any): Promise<void> {
+  try {
+    if (!db || !notice || !notice.id) return;
+    await setDoc(doc(db, 'notifications', notice.id), notice, { merge: true });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `notifications/${notice?.id}`);
+  }
+}
+
+export async function fetchNoticesFromFirestore(): Promise<any[]> {
+  try {
+    if (!db) return [];
+    const fetchPromise = getDocs(collection(db, 'notifications'));
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Firestore connection timeout')), 2500)
+    );
+    const snap = await Promise.race([fetchPromise, timeoutPromise]);
+    return snap.docs.map((d) => d.data());
+  } catch {
+    return [];
+  }
+}
+
+// 7-Day Task Claims Persistence
+export async function syncTaskClaimToFirestore(userId: string, taskProgress: any): Promise<void> {
+  try {
+    if (!db || !userId || !taskProgress) return;
+    await setDoc(
+      doc(db, 'users', userId, 'taskClaims', taskProgress.taskId || 'seven_day_10orders_streak'),
+      {
+        ...taskProgress,
+        userId,
+        updatedAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${userId}/taskClaims`);
+  }
+}
+
+// Order Completion Reward Milestones Persistence
+export async function syncOrderRewardClaimToFirestore(userId: string, orderRewards: any): Promise<void> {
+  try {
+    if (!db || !userId || !orderRewards) return;
+    await setDoc(
+      doc(db, 'users', userId, 'orderRewardClaims', 'milestones_summary'),
+      {
+        ...orderRewards,
+        userId,
+        updatedAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${userId}/orderRewardClaims`);
+  }
+}
+
+// Daily Login Monthly Claims Persistence
+export async function syncDailyLoginToFirestore(userId: string, dailyLogin: any): Promise<void> {
+  try {
+    if (!db || !userId || !dailyLogin) return;
+    const monthDocId = dailyLogin.monthKey || 'current_month';
+    await setDoc(
+      doc(db, 'users', userId, 'dailyLoginClaims', monthDocId),
+      {
+        ...dailyLogin,
+        userId,
+        updatedAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${userId}/dailyLoginClaims`);
+  }
+}
+
+// Referrals Permanent Persistence
+export async function syncReferralToFirestore(referral: any): Promise<void> {
+  try {
+    if (!db || !referral || !referral.id) return;
+    await setDoc(
+      doc(db, 'referrals', referral.id),
+      {
+        ...referral,
+        updatedAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `referrals/${referral?.id}`);
+  }
+}
+
+// Platform Config & Rates Persistence
+export async function syncPlatformSettingsToFirestore(config?: any, rates?: any): Promise<void> {
+  try {
+    if (!db) return;
+    if (config) {
+      await setDoc(
+        doc(db, 'settings', 'platformConfig'),
+        { ...config, updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
+    }
+    if (rates) {
+      await setDoc(
+        doc(db, 'settings', 'exchangeRates'),
+        { ...rates, updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'settings/platformConfig');
+  }
+}
+
+// Batch Full User Sync to Cloud Firestore
+export async function syncAllUserDataToFirestore(
+  d: any,
+  verifier?: { verifierSalt: string; verifierHash: string }
+): Promise<void> {
+  if (!db || !d?.profile?.id) return;
+  const tasks: Promise<void>[] = [syncUserToFirestore({ profile: d.profile, wallet: d.wallet }, verifier)];
+  if (Array.isArray(d.recentOrders)) {
+    d.recentOrders.forEach((o: any) => tasks.push(syncOrderToFirestore(o)));
+  }
+  if (Array.isArray(d.recentWithdrawals)) {
+    d.recentWithdrawals.forEach((w: any) => tasks.push(syncWithdrawalToFirestore(w)));
+  }
+  if (Array.isArray(d.recentLedger)) {
+    d.recentLedger.forEach((l: any) => tasks.push(syncLedgerToFirestore(l)));
+  }
+  if (Array.isArray(d.teamStats?.referrals)) {
+    d.teamStats.referrals.forEach((r: any) => tasks.push(syncReferralToFirestore(r)));
+  }
+  if (d.orderRewards) {
+    tasks.push(syncOrderRewardClaimToFirestore(d.profile.id, d.orderRewards));
+  }
+  if (d.taskProgress) {
+    tasks.push(syncTaskClaimToFirestore(d.profile.id, d.taskProgress));
+  }
+  if (d.dailyLogin) {
+    tasks.push(syncDailyLoginToFirestore(d.profile.id, d.dailyLogin));
+  }
+  if (d.config || d.rates) {
+    tasks.push(syncPlatformSettingsToFirestore(d.config, d.rates));
+  }
+  await Promise.allSettled(tasks);
 }
 

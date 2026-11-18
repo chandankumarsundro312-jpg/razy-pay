@@ -45,6 +45,14 @@ import {
 import { rushApi } from '../../utils/rushApi';
 import { api } from '../../utils/api';
 import {
+  syncAllUserDataToFirestore,
+  syncNoticeToFirestore,
+  syncOrderToFirestore,
+  syncWithdrawalToFirestore,
+  syncUserToFirestore,
+  syncPlatformSettingsToFirestore
+} from '../../lib/firestoreService';
+import {
   UserProfile,
   WalletBalances,
   BuyOrder,
@@ -83,7 +91,6 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [currentTime, setCurrentTime] = useState(new Date().toLocaleTimeString());
   const [copiedText, setCopiedText] = useState<string | null>(null);
 
   // Toast Notification
@@ -127,9 +134,9 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const [userSearchQuery, setUserSearchQuery] = useState('');
   const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'active' | 'suspended' | 'blocked'>('all');
   const [buyOrderSearch, setBuyOrderSearch] = useState('');
-  const [buyOrderStatusFilter, setBuyOrderStatusFilter] = useState<'all' | 'pending' | 'under_review' | 'approved' | 'rejected'>('all');
+  const [buyOrderStatusFilter, setBuyOrderStatusFilter] = useState<'all' | 'pending' | 'under_review' | 'approved' | 'failed' | 'rejected'>('all');
   const [sellOrderSearch, setSellOrderSearch] = useState('');
-  const [sellOrderStatusFilter, setSellOrderStatusFilter] = useState<'all' | 'pending' | 'processing' | 'completed' | 'rejected'>('all');
+  const [sellOrderStatusFilter, setSellOrderStatusFilter] = useState<'all' | 'pending' | 'processing' | 'completed' | 'failed' | 'rejected'>('all');
   const [logFilterCategory, setLogFilterCategory] = useState<string>('all');
   const [logSearch, setLogSearch] = useState('');
 
@@ -176,14 +183,6 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const [settingsForm, setSettingsForm] = useState<Partial<RushPayPlatformConfig>>({});
   const [ratesForm, setRatesForm] = useState<Partial<ExchangeRateConfig>>({});
   const [isSavingSettings, setIsSavingSettings] = useState(false);
-
-  // Live Clock Tick
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setCurrentTime(new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   // Primary Fetch Function
   const fetchAllData = useCallback(async () => {
@@ -242,14 +241,56 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
 
   useEffect(() => {
     fetchAllData();
-  }, [fetchAllData]);
+    const poll = setInterval(async () => {
+      try {
+        const [dashRes, usersRes, buyRes, sellRes] = await Promise.all([
+          rushApi.getAdminDashboard(adminToken).catch(() => null),
+          rushApi.getAllUsers(adminToken).catch(() => null),
+          rushApi.getAllBuyOrders(adminToken).catch(() => null),
+          rushApi.getAllSellOrders(adminToken).catch(() => null)
+        ]);
+        if (dashRes?.data) setOverviewData(dashRes.data);
+        if (usersRes?.users) setUsersList(usersRes.users);
+        if (buyRes?.orders) setBuyOrders(buyRes.orders);
+        if (sellRes?.withdrawals) setSellOrders(sellRes.withdrawals);
+      } catch {
+        // silent background sync
+      }
+    }, 8000);
+    return () => clearInterval(poll);
+  }, [fetchAllData, adminToken]);
+
+  // Keep open User Details modal synced whenever usersList refreshes
+  useEffect(() => {
+    if (!selectedUserForDetail) return;
+    const latest = usersList.find((u) => u.profile.id === selectedUserForDetail.profile.id);
+    if (latest) {
+      setSelectedUserForDetail(latest);
+    }
+  }, [usersList]);
+
+  const openUserDetailsById = useCallback(
+    (userId: string) => {
+      const match = usersList.find((u) => u.profile.id === userId);
+      if (match) {
+        setSelectedUserForDetail(match);
+      } else {
+        showToast('User profile not found in loaded records', 'info');
+      }
+    },
+    [usersList]
+  );
 
   // --- ACTIONS ---
 
   // 1. User Status Toggle
   const handleUpdateUserStatus = async (userId: string, newStatus: 'active' | 'suspended' | 'blocked') => {
     try {
-      await rushApi.updateUserStatus(adminToken, userId, newStatus, `Admin marked status as ${newStatus}`);
+      const res = await rushApi.updateUserStatus(adminToken, userId, newStatus, `Admin marked status as ${newStatus}`);
+      const targetUser = usersList.find((u) => u.profile.id === userId);
+      if (res?.profile) {
+        syncUserToFirestore({ profile: res.profile, wallet: targetUser?.wallet }).catch(() => {});
+      }
       showToast(`User status updated to ${newStatus}`);
       fetchAllData();
       if (onRefreshData) onRefreshData();
@@ -262,6 +303,13 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const handleToggleFreezeWallet = async (userId: string, currentlySuspended: boolean) => {
     try {
       await rushApi.freezeWallet(adminToken, userId, !currentlySuspended, currentlySuspended ? 'Admin unfreezed wallet' : 'Admin froze wallet');
+      const targetUser = usersList.find((u) => u.profile.id === userId);
+      if (targetUser) {
+        syncUserToFirestore({
+          profile: { ...targetUser.profile, accountStatus: currentlySuspended ? 'active' : 'suspended' },
+          wallet: targetUser.wallet
+        }).catch(() => {});
+      }
       showToast(currentlySuspended ? 'Wallet unfreezed successfully' : 'Wallet frozen and secured');
       fetchAllData();
       if (onRefreshData) onRefreshData();
@@ -287,7 +335,15 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
     setIsSubmittingAdjust(true);
     try {
       const deltaPaise = Math.round(units * 100) * (walletAdjustDirection === 'add' ? 1 : -1);
-      await rushApi.adjustUserWallet(adminToken, adjustWalletModal.userId, deltaPaise, walletAdjustReason.trim());
+      const res = await rushApi.adjustUserWallet(adminToken, adjustWalletModal.userId, deltaPaise, walletAdjustReason.trim());
+      if (res?.userSnapshot) {
+        syncAllUserDataToFirestore(res.userSnapshot).catch(() => {});
+      } else {
+        const targetUser = usersList.find((u) => u.profile.id === adjustWalletModal.userId);
+        if (res?.wallet && targetUser) {
+          syncUserToFirestore({ profile: targetUser.profile, wallet: res.wallet }).catch(() => {});
+        }
+      }
       showToast(`Wallet adjusted: ${walletAdjustDirection === 'add' ? '+' : '-'}${units} RP successfully!`);
       setAdjustWalletModal(null);
       setWalletAdjustAmount('');
@@ -304,7 +360,12 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   // 4. Buy RP Order: Approve
   const handleApproveBuyOrder = async (orderId: string, utr?: string) => {
     try {
-      await rushApi.approveBuyOrder(adminToken, orderId, utr);
+      const res = await rushApi.approveBuyOrder(adminToken, orderId, utr);
+      if (res?.userSnapshot) {
+        syncAllUserDataToFirestore(res.userSnapshot).catch(() => {});
+      } else if (res?.order) {
+        syncOrderToFirestore(res.order).catch(() => {});
+      }
       showToast(`Order ${orderId} approved! RP balance auto-credited to user wallet.`);
       setSelectedOrderProof(null);
       setCustomApprovalUtr('');
@@ -318,7 +379,10 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   // 5. Buy RP Order: Reject
   const handleRejectBuyOrder = async (orderId: string, reason: string = 'Payment verification failed') => {
     try {
-      await rushApi.rejectBuyOrder(adminToken, orderId, reason);
+      const res = await rushApi.rejectBuyOrder(adminToken, orderId, reason);
+      if (res?.order) {
+        syncOrderToFirestore(res.order).catch(() => {});
+      }
       showToast(`Order ${orderId} marked as rejected.`);
       setSelectedOrderProof(null);
       fetchAllData();
@@ -328,11 +392,32 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
     }
   };
 
-  // 6. Sell RP Order: Process / Complete / Reject
-  const handleProcessSellOrder = async (withdrawalId: string, status: 'processing' | 'completed' | 'rejected', reason?: string) => {
+  // 6. Sell RP Order: Approve / Fail / Process / Reject
+  const handleProcessSellOrder = async (
+    withdrawalId: string,
+    status: 'processing' | 'completed' | 'failed' | 'rejected',
+    reason?: string
+  ) => {
     try {
-      await rushApi.processSellOrder(adminToken, withdrawalId, status, reason, `NPCI_TXN_${Date.now()}`);
-      showToast(`Sell request ${withdrawalId} status set to: ${status}`);
+      const res = await rushApi.processSellOrder(
+        adminToken,
+        withdrawalId,
+        status,
+        reason,
+        `NPCI_TXN_${Date.now()}`
+      );
+      if (res?.userSnapshot) {
+        syncAllUserDataToFirestore(res.userSnapshot).catch(() => {});
+      } else if (res?.withdrawal) {
+        syncWithdrawalToFirestore(res.withdrawal).catch(() => {});
+      }
+      if (status === 'completed') {
+        showToast(`Request ${withdrawalId} Approved! Moved to Successful.`);
+      } else if (status === 'failed') {
+        showToast(`Request ${withdrawalId} marked Failed! Funds restored to user wallet.`);
+      } else {
+        showToast(`Sell request ${withdrawalId} status set to: ${status}`);
+      }
       fetchAllData();
       if (onRefreshData) onRefreshData();
     } catch (err: any) {
@@ -360,10 +445,11 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
     e.preventDefault();
     setIsSavingSettings(true);
     try {
-      await rushApi.updateWebsiteSettings(adminToken, {
+      const res = await rushApi.updateWebsiteSettings(adminToken, {
         config: settingsForm,
         rates: ratesForm
       });
+      syncPlatformSettingsToFirestore(res?.config || settingsForm, res?.rates || ratesForm).catch(() => {});
       showToast('Platform settings & RP exchange rates saved successfully!');
       fetchAllData();
       if (onRefreshData) onRefreshData();
@@ -383,18 +469,22 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
     }
     setIsSendingNotif(true);
     try {
-      await rushApi.sendNotification(adminToken, {
+      const notifRes = await rushApi.sendNotification(adminToken, {
         targetType: notifTargetType,
         targetUserId: notifTargetType === 'user' ? notifTargetUserId : undefined,
         title: notifTitle.trim(),
         message: notifMessage.trim(),
         type: notifType
       });
+      if (notifRes?.notification) {
+        syncNoticeToFirestore(notifRes.notification).catch(() => {});
+      }
       showToast('Notification published successfully!');
       setIsNewNotifModalOpen(false);
       setNotifTitle('');
       setNotifMessage('');
       fetchAllData();
+      if (onRefreshData) onRefreshData();
     } catch (err: any) {
       showToast(err.message || 'Failed to broadcast notification', 'error');
     } finally {
@@ -584,7 +674,12 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
         w.userId.toLowerCase().includes(q) ||
         dest.toLowerCase().includes(q);
 
-      const matchStatus = sellOrderStatusFilter === 'all' || w.status === sellOrderStatusFilter;
+      const matchStatus =
+        sellOrderStatusFilter === 'all'
+          ? true
+          : sellOrderStatusFilter === 'pending'
+          ? w.status === 'pending' || w.status === 'under_review'
+          : w.status === sellOrderStatusFilter;
       return matchSearch && matchStatus;
     });
   }, [sellOrders, sellOrderSearch, sellOrderStatusFilter]);
@@ -923,12 +1018,6 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3">
-            {/* Live IST Clock */}
-            <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-blue-950/40 border border-blue-500/20 text-xs font-mono text-blue-300">
-              <Clock className="w-3.5 h-3.5 text-blue-400" />
-              <span>{currentTime} IST</span>
-            </div>
-
             {/* Manual Sync / Refresh Button */}
             <button
               onClick={fetchAllData}
@@ -1339,7 +1428,14 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                             </span>
                           </div>
                           <p className="text-slate-400 text-[11px] mt-0.5">
-                            {order.userName || order.userId} • UTR: {order.utrNumber || order.paymentReference || 'Awaiting'}
+                            <button
+                              type="button"
+                              onClick={() => openUserDetailsById(order.userId)}
+                              className="hover:text-blue-400 hover:underline font-medium cursor-pointer"
+                            >
+                              {order.userName || order.userId}
+                            </button>{' '}
+                            • UTR: {order.utrNumber || order.paymentReference || 'Awaiting'}
                           </p>
                         </div>
                         <div className="text-right">
@@ -1396,20 +1492,37 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                             </span>
                           </div>
                           <p className="text-slate-400 text-[11px] mt-0.5">
-                            {w.userName} • {w.destinationUpiId || w.destinationAccount?.upiId || w.bankAccountNumber || w.destinationAccount?.accountNumber || 'N/A'}
+                            <button
+                              type="button"
+                              onClick={() => openUserDetailsById(w.userId)}
+                              className="hover:text-blue-400 hover:underline font-medium cursor-pointer"
+                            >
+                              {w.userName}
+                            </button>{' '}
+                            • {w.destinationUpiId || w.destinationAccount?.upiId || w.bankAccountNumber || w.destinationAccount?.accountNumber || 'N/A'}
                           </p>
                         </div>
                         <div className="text-right">
                           <p className="font-mono font-bold text-indigo-300">
                             {w.payUnits ?? w.unitsToSell ?? 0} RP → ₹{((w.payoutPaise ?? w.netAmountPaise ?? 0) / 100).toFixed(2)}
                           </p>
-                          {w.status === 'pending' && (
-                            <button
-                              onClick={() => handleProcessSellOrder(w.id, 'completed')}
-                              className="mt-1 px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-[11px]"
-                            >
-                              Approve Payout
-                            </button>
+                          {(w.status === 'pending' || w.status === 'under_review' || w.status === 'processing') && (
+                            <div className="mt-1 flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleProcessSellOrder(w.id, 'completed', 'Approved by Admin')}
+                                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] cursor-pointer"
+                              >
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleProcessSellOrder(w.id, 'failed', 'Marked failed by Admin')}
+                                className="px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-500 text-white font-semibold text-[11px] cursor-pointer"
+                              >
+                                Fail
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1495,14 +1608,13 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                         <th className="py-3 px-4">Account Status</th>
                         <th className="py-3 px-4">Wallet Balance</th>
                         <th className="py-3 px-4">KYC State</th>
-                        <th className="py-3 px-4">Registered Date</th>
                         <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60 font-sans">
                       {filteredUsers.length === 0 ? (
                         <tr>
-                          <td colSpan={6} className="py-8 text-center text-slate-500">
+                          <td colSpan={5} className="py-8 text-center text-slate-500">
                             No users found matching query.
                           </td>
                         </tr>
@@ -1510,9 +1622,15 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                         filteredUsers.map((u) => {
                           const isFrozen = u.profile.accountStatus === 'suspended';
                           return (
-                            <tr key={u.profile.id} className="hover:bg-slate-800/40 transition-colors">
+                            <tr
+                              key={u.profile.id}
+                              onClick={() => setSelectedUserForDetail(u)}
+                              className="hover:bg-slate-800/50 transition-colors cursor-pointer"
+                            >
                               <td className="py-3.5 px-4">
-                                <div className="font-bold text-white text-sm">{u.profile.fullName}</div>
+                                <div className="font-bold text-white text-sm hover:text-blue-400 transition-colors">
+                                  {u.profile.fullName}
+                                </div>
                                 <div className="text-[11px] text-slate-400 font-mono">
                                   {u.profile.mobile} • {u.profile.email}
                                 </div>
@@ -1554,45 +1672,47 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                                 </span>
                               </td>
 
-                              <td className="py-3.5 px-4 text-slate-400 font-mono text-[11px]">
-                                {new Date(u.profile.createdAt).toLocaleDateString('en-IN', {
-                                  year: 'numeric',
-                                  month: 'short',
-                                  day: 'numeric'
-                                })}
-                              </td>
-
                               <td className="py-3.5 px-4 text-right">
                                 <div className="flex items-center justify-end gap-1.5">
                                   {/* View Profile */}
                                   <button
-                                    onClick={() => setSelectedUserForDetail(u)}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedUserForDetail(u);
+                                    }}
                                     title="View Full Profile"
-                                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white"
+                                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
                                   >
                                     <Eye className="w-3.5 h-3.5" />
                                   </button>
 
                                   {/* Adjust Balance */}
                                   <button
-                                    onClick={() =>
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
                                       setAdjustWalletModal({
                                         userId: u.profile.id,
                                         userName: u.profile.fullName,
                                         currentPaise: u.wallet.availablePaise
-                                      })
-                                    }
+                                      });
+                                    }}
                                     title="Manually Adjust RP Wallet"
-                                    className="p-1.5 rounded-lg bg-blue-600/30 hover:bg-blue-600/50 text-blue-300 hover:text-white border border-blue-500/30"
+                                    className="p-1.5 rounded-lg bg-blue-600/30 hover:bg-blue-600/50 text-blue-300 hover:text-white border border-blue-500/30 cursor-pointer"
                                   >
                                     <DollarSign className="w-3.5 h-3.5" />
                                   </button>
 
                                   {/* Freeze / Unfreeze Account */}
                                   <button
-                                    onClick={() => handleToggleFreezeWallet(u.profile.id, isFrozen)}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleToggleFreezeWallet(u.profile.id, isFrozen);
+                                    }}
                                     title={isFrozen ? 'Unfreeze Wallet' : 'Freeze Wallet'}
-                                    className={`p-1.5 rounded-lg border ${
+                                    className={`p-1.5 rounded-lg border cursor-pointer ${
                                       isFrozen
                                         ? 'bg-amber-600/30 border-amber-500/40 text-amber-300 hover:bg-amber-600/50'
                                         : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-amber-400'
@@ -1652,7 +1772,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-slate-400 font-medium">Filter:</span>
                   <div className="flex items-center p-1 rounded-xl bg-slate-900 border border-slate-800 text-xs">
-                    {(['all', 'pending', 'under_review', 'approved', 'rejected'] as const).map((st) => (
+                    {(['all', 'pending', 'under_review', 'approved', 'failed', 'rejected'] as const).map((st) => (
                       <button
                         key={st}
                         onClick={() => setBuyOrderStatusFilter(st)}
@@ -1675,7 +1795,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#0e162b] text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800">
                       <tr>
-                        <th className="py-3 px-4">Order ID & Date</th>
+                        <th className="py-3 px-4">Order ID</th>
                         <th className="py-3 px-4">User Details</th>
                         <th className="py-3 px-4">RP & INR Amount</th>
                         <th className="py-3 px-4">Payment UTR / Ref</th>
@@ -1695,19 +1815,20 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                           <tr key={order.id} className="hover:bg-slate-800/40 transition-colors">
                             <td className="py-3.5 px-4">
                               <span className="font-mono font-bold text-white text-sm">{order.id}</span>
-                              <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                                {new Date(order.createdAt).toLocaleString('en-IN', {
-                                  month: 'short',
-                                  day: 'numeric',
-                                  hour: '2-digit',
-                                  minute: '2-digit'
-                                })}
-                              </div>
                             </td>
 
                             <td className="py-3.5 px-4">
-                              <div className="font-bold text-slate-200">{order.userName || 'Customer'}</div>
-                              <div className="text-[11px] text-slate-400 font-mono">{order.userId}</div>
+                              <button
+                                type="button"
+                                onClick={() => openUserDetailsById(order.userId)}
+                                className="text-left group cursor-pointer"
+                                title="View User Details"
+                              >
+                                <div className="font-bold text-slate-200 group-hover:text-blue-400 group-hover:underline">
+                                  {order.userName || 'Customer'}
+                                </div>
+                                <div className="text-[11px] text-slate-400 font-mono">{order.userId}</div>
+                              </button>
                             </td>
 
                             <td className="py-3.5 px-4">
@@ -1836,7 +1957,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-slate-400 font-medium">Status:</span>
                   <div className="flex items-center p-1 rounded-xl bg-slate-900 border border-slate-800 text-xs">
-                    {(['all', 'pending', 'processing', 'completed', 'rejected'] as const).map((st) => (
+                    {(['all', 'pending', 'processing', 'completed', 'failed', 'rejected'] as const).map((st) => (
                       <button
                         key={st}
                         onClick={() => setSellOrderStatusFilter(st)}
@@ -1859,7 +1980,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#0e162b] text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800">
                       <tr>
-                        <th className="py-3 px-4">Payout ID & Date</th>
+                        <th className="py-3 px-4">Payout ID</th>
                         <th className="py-3 px-4">User Details</th>
                         <th className="py-3 px-4">RP & Payout Amount</th>
                         <th className="py-3 px-4">Disbursement Destination</th>
@@ -1879,19 +2000,20 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                           <tr key={w.id} className="hover:bg-slate-800/40 transition-colors">
                             <td className="py-3.5 px-4">
                               <span className="font-mono font-bold text-white text-sm">{w.id}</span>
-                              <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                                {new Date(w.createdAt).toLocaleString('en-IN', {
-                                  month: 'short',
-                                  day: 'numeric',
-                                  hour: '2-digit',
-                                  minute: '2-digit'
-                                })}
-                              </div>
                             </td>
 
                             <td className="py-3.5 px-4">
-                              <div className="font-bold text-slate-200">{w.userName}</div>
-                              <div className="text-[11px] text-slate-400 font-mono">{w.userMobile}</div>
+                              <button
+                                type="button"
+                                onClick={() => openUserDetailsById(w.userId)}
+                                className="text-left group cursor-pointer"
+                                title="View User Details"
+                              >
+                                <div className="font-bold text-slate-200 group-hover:text-blue-400 group-hover:underline">
+                                  {w.userName}
+                                </div>
+                                <div className="text-[11px] text-slate-400 font-mono">{w.userMobile}</div>
+                              </button>
                             </td>
 
                             <td className="py-3.5 px-4">
@@ -1939,29 +2061,23 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
 
                             <td className="py-3.5 px-4 text-right">
                               <div className="flex items-center justify-end gap-1.5">
-                                {w.status === 'pending' && (
-                                  <button
-                                    onClick={() => handleProcessSellOrder(w.id, 'processing')}
-                                    className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium text-xs"
-                                  >
-                                    Queue Dispatch
-                                  </button>
-                                )}
-
-                                {(w.status === 'pending' || w.status === 'processing') && (
+                                {(w.status === 'pending' || w.status === 'under_review' || w.status === 'processing') && (
                                   <>
                                     <button
-                                      onClick={() => handleProcessSellOrder(w.id, 'completed')}
-                                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs flex items-center gap-1"
+                                      type="button"
+                                      onClick={() => handleProcessSellOrder(w.id, 'completed', 'Approved by Admin')}
+                                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs flex items-center gap-1 cursor-pointer"
                                     >
                                       <Check className="w-3 h-3" />
-                                      <span>Disburse</span>
+                                      <span>Approve</span>
                                     </button>
                                     <button
-                                      onClick={() => handleProcessSellOrder(w.id, 'rejected', 'Bank account invalid')}
-                                      className="px-2 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-900 border border-rose-500/30 text-rose-300 text-xs"
+                                      type="button"
+                                      onClick={() => handleProcessSellOrder(w.id, 'failed', 'Marked failed by Admin')}
+                                      className="px-2.5 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white font-semibold text-xs flex items-center gap-1 cursor-pointer"
                                     >
-                                      Reject
+                                      <XCircle className="w-3 h-3" />
+                                      <span>Fail</span>
                                     </button>
                                   </>
                                 )}
@@ -1998,7 +2114,8 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   return (
                     <div
                       key={u.profile.id}
-                      className="p-5 rounded-3xl bg-gradient-to-b from-[#0e162b] to-[#0a1020] border border-blue-500/20 shadow-xl relative overflow-hidden"
+                      onClick={() => setSelectedUserForDetail(u)}
+                      className="p-5 rounded-3xl bg-gradient-to-b from-[#0e162b] to-[#0a1020] border border-blue-500/20 hover:border-blue-400/50 shadow-xl relative overflow-hidden cursor-pointer transition-all"
                     >
                       <div className="flex items-center justify-between">
                         <div>
@@ -2045,22 +2162,28 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                       {/* Controls */}
                       <div className="mt-4 pt-3 border-t border-slate-800/80 flex items-center justify-between">
                         <button
-                          onClick={() =>
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
                             setAdjustWalletModal({
                               userId: u.profile.id,
                               userName: u.profile.fullName,
                               currentPaise: u.wallet.availablePaise
-                            })
-                          }
-                          className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-medium text-xs flex items-center gap-1.5"
+                            });
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-medium text-xs flex items-center gap-1.5 cursor-pointer"
                         >
                           <DollarSign className="w-3.5 h-3.5" />
                           <span>Adjust Balance</span>
                         </button>
 
                         <button
-                          onClick={() => handleToggleFreezeWallet(u.profile.id, isSuspended)}
-                          className={`px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 ${
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleFreezeWallet(u.profile.id, isSuspended);
+                          }}
+                          className={`px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
                             isSuspended
                               ? 'bg-amber-950/40 border-amber-500/40 text-amber-300 hover:bg-amber-900/40'
                               : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
@@ -2517,17 +2640,6 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                           Target: {notif.targetType === 'all' ? 'All Registered Users' : `User ${notif.targetUserId}`} • Dispatched by {notif.createdBy}
                         </div>
                       </div>
-
-                      <div className="text-right shrink-0">
-                        <span className="text-[11px] font-mono text-slate-400">
-                          {new Date(notif.createdAt).toLocaleString('en-IN', {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit'
-                          })}
-                        </span>
-                      </div>
                     </div>
                   ))
                 )}
@@ -2798,9 +2910,6 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                                 {m.sender === 'agent' ? '🛡️ Agent (You)' : `👤 ${m.senderName}`}:
                               </span>{' '}
                               <span className="text-slate-300">{m.message}</span>
-                              <span className="text-[10px] text-slate-500 ml-2 font-mono">
-                                {new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                              </span>
                             </div>
                           ))}
                         </div>
@@ -2876,7 +2985,6 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#0e162b] text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800">
                       <tr>
-                        <th className="py-3 px-4">Timestamp (IST)</th>
                         <th className="py-3 px-4">Admin Actor</th>
                         <th className="py-3 px-4">Category</th>
                         <th className="py-3 px-4">Action Summary</th>
@@ -2887,23 +2995,13 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                     <tbody className="divide-y divide-slate-800/60 font-mono">
                       {filteredAuditLogs.length === 0 ? (
                         <tr>
-                          <td colSpan={6} className="py-8 text-center text-slate-500 font-sans">
+                          <td colSpan={5} className="py-8 text-center text-slate-500 font-sans">
                             No audit logs found.
                           </td>
                         </tr>
                       ) : (
                         filteredAuditLogs.map((log) => (
                           <tr key={log.id} className="hover:bg-slate-800/40 transition-colors">
-                            <td className="py-3 px-4 text-slate-400 whitespace-nowrap text-[11px]">
-                              {new Date(log.timestamp).toLocaleString('en-IN', {
-                                month: 'short',
-                                day: 'numeric',
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                second: '2-digit'
-                              })}
-                            </td>
-
                             <td className="py-3 px-4">
                               <span className="font-bold text-blue-400">{log.adminName}</span>
                             </td>
@@ -2938,67 +3036,348 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
       {/* =====================================================================
           MODAL 1: USER DETAILS MODAL
          ===================================================================== */}
-      {selectedUserForDetail && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in">
-          <div className="w-full max-w-xl bg-[#090e1c] border border-blue-500/30 rounded-3xl p-6 shadow-2xl space-y-5">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div>
-                <h3 className="text-lg font-bold text-white">{selectedUserForDetail.profile.fullName}</h3>
-                <p className="text-xs text-slate-400 font-mono">{selectedUserForDetail.profile.id}</p>
-              </div>
-              <button
-                onClick={() => setSelectedUserForDetail(null)}
-                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      {selectedUserForDetail && (() => {
+        const uProfile = selectedUserForDetail.profile;
+        const uWallet = selectedUserForDetail.wallet;
+        const isFrozen = uProfile.accountStatus === 'suspended';
+        const isBlocked = uProfile.accountStatus === 'blocked';
+        const userBuyOrders = buyOrders.filter((o) => o.userId === uProfile.id);
+        const userSellOrders = sellOrders.filter((w) => w.userId === uProfile.id);
+        const approvedBuyCount = userBuyOrders.filter((o) => o.status === 'approved').length;
+        const pendingBuyCount = userBuyOrders.filter((o) => o.status === 'pending' || o.status === 'under_review').length;
+        const failedBuyCount = userBuyOrders.filter((o) => o.status === 'failed' || o.status === 'rejected').length;
 
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                <span className="text-[10px] text-slate-500 uppercase block">Mobile</span>
-                <span className="font-mono font-bold text-white text-sm">{selectedUserForDetail.profile.mobile}</span>
+        return (
+          <div
+            onClick={() => setSelectedUserForDetail(null)}
+            className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-[#090e1c] border border-blue-500/30 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-5"
+            >
+              {/* Header */}
+              <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-800">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-lg sm:text-xl font-black text-white">{uProfile.fullName}</h3>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        uProfile.accountStatus === 'active'
+                          ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                          : uProfile.accountStatus === 'suspended'
+                          ? 'bg-amber-500/20 text-amber-400 border-amber-500/30'
+                          : 'bg-rose-500/20 text-rose-400 border-rose-500/30'
+                      }`}
+                    >
+                      {uProfile.accountStatus.toUpperCase()}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
+                      KYC: {uProfile.kycStatus.toUpperCase()}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs text-slate-400 font-mono">
+                    <span className="truncate">{uProfile.id}</span>
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(uProfile.id, 'User ID')}
+                      className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                      title="Copy User ID"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedUserForDetail(null)}
+                  className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                <span className="text-[10px] text-slate-500 uppercase block">Email</span>
-                <span className="font-mono text-white text-xs truncate block">{selectedUserForDetail.profile.email}</span>
+
+              {/* Profile & Security Details */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                  <span className="text-[10px] text-slate-500 uppercase block">Mobile</span>
+                  <div className="flex items-center justify-between gap-1 mt-0.5">
+                    <span className="font-mono font-bold text-white text-sm">{uProfile.mobile}</span>
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(uProfile.mobile, 'Mobile')}
+                      className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                  <span className="text-[10px] text-slate-500 uppercase block">Email</span>
+                  <span className="font-mono text-white text-xs truncate block mt-1">{uProfile.email}</span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                  <span className="text-[10px] text-slate-500 uppercase block">Referral Code</span>
+                  <span className="font-mono font-bold text-cyan-400 text-sm block mt-0.5">{uProfile.referralCode}</span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                  <span className="text-[10px] text-slate-500 uppercase block">Referred By</span>
+                  <span className="font-mono text-slate-200 text-xs block mt-1 truncate">
+                    {uProfile.referredBy || 'Direct Signup'}
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                  <span className="text-[10px] text-slate-500 uppercase block">Transaction PIN</span>
+                  <span
+                    className={`font-bold text-xs block mt-1 ${
+                      uProfile.hasPin ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  >
+                    {uProfile.hasPin ? 'Configured' : 'Not Set'}
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                  <span className="text-[10px] text-slate-500 uppercase block">Account Role</span>
+                  <span className="font-mono font-bold text-blue-300 text-xs uppercase block mt-1">
+                    {uProfile.role}
+                  </span>
+                </div>
               </div>
-              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                <span className="text-[10px] text-slate-500 uppercase block">Available Balance</span>
-                <span className="font-mono font-bold text-emerald-400 text-sm">
-                  ₹{(selectedUserForDetail.wallet.availablePaise / 100).toFixed(2)}
+
+              {/* Saved Payout Account Info if present */}
+              {(uProfile.upiId || uProfile.bankAccount?.accountNumber) && (
+                <div className="p-3.5 rounded-2xl bg-slate-900/80 border border-slate-800 text-xs space-y-1.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                    Saved Payout Details
+                  </span>
+                  {uProfile.upiId && (
+                    <div className="font-mono text-cyan-300">
+                      UPI ID: <span className="font-bold">{uProfile.upiId}</span>
+                      {uProfile.upiHolderName ? ` (${uProfile.upiHolderName})` : ''}
+                    </div>
+                  )}
+                  {uProfile.bankAccount?.accountNumber && (
+                    <div className="font-mono text-slate-200">
+                      A/C: <span className="font-bold">{uProfile.bankAccount.accountNumber}</span> • IFSC:{' '}
+                      {uProfile.bankAccount.ifscCode}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Full Wallet Ledger Breakdown */}
+              <div className="space-y-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
+                  Wallet Ledger Summary
                 </span>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs font-mono">
+                  <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/30">
+                    <span className="text-[10px] text-emerald-300/80 uppercase block">Available</span>
+                    <span className="font-bold text-emerald-400 text-sm">
+                      ₹{(uWallet.availablePaise / 100).toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] text-slate-500 uppercase block">In Review</span>
+                    <span className="font-bold text-amber-400 text-sm">
+                      ₹{(uWallet.inReviewPaise / 100).toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] text-slate-500 uppercase block">Deposited</span>
+                    <span className="font-bold text-white text-sm">
+                      ₹{(uWallet.totalDepositedPaise / 100).toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] text-slate-500 uppercase block">Withdrawn</span>
+                    <span className="font-bold text-slate-200 text-sm">
+                      ₹{(uWallet.totalWithdrawnPaise / 100).toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="col-span-2 sm:col-span-1 p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] text-slate-500 uppercase block">Earned</span>
+                    <span className="font-bold text-purple-300 text-sm">
+                      ₹{(uWallet.totalEarnedPaise / 100).toFixed(2)}
+                    </span>
+                  </div>
+                </div>
               </div>
-              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                <span className="text-[10px] text-slate-500 uppercase block">Referral Code</span>
-                <span className="font-mono font-bold text-cyan-400 text-sm">{selectedUserForDetail.profile.referralCode}</span>
-              </div>
-            </div>
 
-            <div className="pt-2 flex justify-end gap-2">
-              <button
-                onClick={() => {
-                  setAdjustWalletModal({
-                    userId: selectedUserForDetail.profile.id,
-                    userName: selectedUserForDetail.profile.fullName,
-                    currentPaise: selectedUserForDetail.wallet.availablePaise
-                  });
-                  setSelectedUserForDetail(null);
-                }}
-                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs"
-              >
-                Adjust Wallet
-              </button>
-              <button
-                onClick={() => setSelectedUserForDetail(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
-              >
-                Close
-              </button>
+              {/* Buy & Sell Orders Activity */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                {/* User Buy Orders */}
+                <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-white">Buy RP Orders ({userBuyOrders.length})</span>
+                    <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                      <span className="text-emerald-400">{approvedBuyCount} OK</span>
+                      <span className="text-amber-400">{pendingBuyCount} Pnd</span>
+                      <span className="text-rose-400">{failedBuyCount} Fail</span>
+                    </div>
+                  </div>
+                  {userBuyOrders.length === 0 ? (
+                    <p className="text-[11px] text-slate-500 py-2">No Buy RP orders placed yet.</p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                      {userBuyOrders.slice(0, 10).map((o) => (
+                        <div
+                          key={o.id}
+                          onClick={() => {
+                            setSelectedUserForDetail(null);
+                            setSelectedOrderProof(o);
+                          }}
+                          className="p-2 rounded-xl bg-slate-950 border border-slate-800 hover:border-blue-500/40 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-bold text-white text-[11px] truncate">{o.id}</div>
+                            <div className="text-[10px] text-slate-400 font-mono truncate">
+                              UTR: {o.utrNumber || o.paymentReference || 'None'}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="font-mono font-bold text-emerald-400 text-[11px]">
+                              ₹{(o.inrAmountPaise / 100).toFixed(0)}
+                            </div>
+                            <span
+                              className={`text-[9px] font-bold uppercase ${
+                                o.status === 'approved'
+                                  ? 'text-emerald-400'
+                                  : o.status === 'pending' || o.status === 'under_review'
+                                  ? 'text-amber-400'
+                                  : 'text-rose-400'
+                              }`}
+                            >
+                              {o.status.replace('_', ' ')}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* User Sell / Payout Requests */}
+                <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-white">Sell / Payouts ({userSellOrders.length})</span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {userSellOrders.filter((w) => w.status === 'completed').length} Completed
+                    </span>
+                  </div>
+                  {userSellOrders.length === 0 ? (
+                    <p className="text-[11px] text-slate-500 py-2">No withdrawal requests yet.</p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                      {userSellOrders.slice(0, 10).map((w) => (
+                        <div
+                          key={w.id}
+                          className="p-2 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-bold text-white text-[11px] truncate">{w.id}</div>
+                            <div className="text-[10px] text-cyan-300 font-mono truncate">
+                              {w.destinationUpiId || w.destinationAccount?.upiId || w.bankAccountNumber || w.destinationAccount?.accountNumber || 'N/A'}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0 flex flex-col items-end gap-1">
+                            <div className="font-mono font-bold text-indigo-300 text-[11px]">
+                              ₹{((w.payoutPaise ?? w.netAmountPaise ?? 0) / 100).toFixed(0)}
+                            </div>
+                            <span
+                              className={`text-[9px] font-bold uppercase ${
+                                w.status === 'completed'
+                                  ? 'text-emerald-400'
+                                  : w.status === 'pending' || w.status === 'under_review' || w.status === 'processing'
+                                  ? 'text-amber-400'
+                                  : 'text-rose-400'
+                              }`}
+                            >
+                              {w.status}
+                            </span>
+                            {(w.status === 'pending' || w.status === 'under_review' || w.status === 'processing') && (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleProcessSellOrder(w.id, 'completed', 'Approved by Admin')}
+                                  className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[10px] cursor-pointer"
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleProcessSellOrder(w.id, 'failed', 'Marked failed by Admin')}
+                                  className="px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-500 text-white font-semibold text-[10px] cursor-pointer"
+                                >
+                                  Fail
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Footer Actions */}
+              <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleFreezeWallet(uProfile.id, isFrozen)}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-semibold border flex items-center gap-1.5 cursor-pointer ${
+                      isFrozen
+                        ? 'bg-amber-600/30 border-amber-500/40 text-amber-300 hover:bg-amber-600/50'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-amber-400'
+                    }`}
+                  >
+                    {isFrozen ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                    <span>{isFrozen ? 'Unfreeze Wallet' : 'Freeze Wallet'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleUpdateUserStatus(uProfile.id, isBlocked ? 'active' : 'blocked')}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-semibold border cursor-pointer ${
+                      isBlocked
+                        ? 'bg-emerald-600/30 border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/50'
+                        : 'bg-rose-950/60 border-rose-500/30 text-rose-300 hover:bg-rose-900'
+                    }`}
+                  >
+                    {isBlocked ? 'Activate Account' : 'Block Account'}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdjustWalletModal({
+                        userId: uProfile.id,
+                        userName: uProfile.fullName,
+                        currentPaise: uWallet.availablePaise
+                      });
+                      setSelectedUserForDetail(null);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs cursor-pointer"
+                  >
+                    Adjust Wallet
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedUserForDetail(null)}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* =====================================================================
           MODAL 2: MANUAL WALLET ADJUSTMENT MODAL (WITH AUDIT COMPLIANCE)

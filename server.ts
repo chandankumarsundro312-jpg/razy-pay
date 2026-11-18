@@ -20,6 +20,8 @@ import { saveUserToSupabase, isSupabaseConfigured } from "./src/lib/supabase";
 // ============================================================================
 const DATA_DIR = process.env.VERCEL ? path.join('/tmp', 'chandan-store-data') : path.join(process.cwd(), "data");
 const DB_FILE = path.join(DATA_DIR, "chandan-store-db.json");
+const DB_BACKUP_FILE = path.join(DATA_DIR, "chandan-store-db.backup.json");
+const DB_TMP_FILE = path.join(DATA_DIR, "chandan-store-db.json.tmp");
 
 try {
   if (!fs.existsSync(DATA_DIR)) {
@@ -58,37 +60,39 @@ const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
 const INITIAL_PHONES: PhoneListing[] = COMPREHENSIVE_PHONE_FLEET;
 
 function loadDatabase(): ChandanStoreDatabase {
-  try {
-    if (fs.existsSync(DB_FILE)) {
-      const data = fs.readFileSync(DB_FILE, "utf-8");
-      const parsed = JSON.parse(data);
-      const existingIds = new Set((parsed.phones || []).map((p: any) => p.id));
-      const missingFleet = COMPREHENSIVE_PHONE_FLEET.filter((p) => !existingIds.has(p.id));
-      const loadedPhones = [...(parsed.phones || []), ...missingFleet].map((p: any) => ({
-        ...p,
-        securityDeposit: p.securityDeposit !== undefined ? Number(p.securityDeposit) : 0
-      }));
-      const loadedBookings = (parsed.bookings || []).map((b: any) => ({
-        ...b,
-        securityDeposit: b.securityDeposit !== undefined ? Number(b.securityDeposit) : 0,
-        platformFee: 0,
-        totalPayable: b.rentalCharges + (b.deliveryFee || 0) + (b.securityDeposit || 0)
-      }));
-      const dbInstance: ChandanStoreDatabase = {
-        phones: loadedPhones,
-        bookings: loadedBookings,
-        payments: parsed.payments || [],
-        qrSettings: { ...DEFAULT_QR_SETTINGS, ...(parsed.qrSettings || {}) },
-        settings: { ...DEFAULT_WEBSITE_SETTINGS, ...(parsed.settings || {}), platformFee: 0 },
-        auditLogs: parsed.auditLogs || []
-      };
-      if (missingFleet.length > 0) {
-        saveDatabase(dbInstance);
+  for (const candidate of [DB_FILE, DB_BACKUP_FILE]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const data = fs.readFileSync(candidate, "utf-8");
+        const parsed = JSON.parse(data);
+        const existingIds = new Set((parsed.phones || []).map((p: any) => p.id));
+        const missingFleet = COMPREHENSIVE_PHONE_FLEET.filter((p) => !existingIds.has(p.id));
+        const loadedPhones = [...(parsed.phones || []), ...missingFleet].map((p: any) => ({
+          ...p,
+          securityDeposit: p.securityDeposit !== undefined ? Number(p.securityDeposit) : 0
+        }));
+        const loadedBookings = (parsed.bookings || []).map((b: any) => ({
+          ...b,
+          securityDeposit: b.securityDeposit !== undefined ? Number(b.securityDeposit) : 0,
+          platformFee: 0,
+          totalPayable: b.rentalCharges + (b.deliveryFee || 0) + (b.securityDeposit || 0)
+        }));
+        const dbInstance: ChandanStoreDatabase = {
+          phones: loadedPhones,
+          bookings: loadedBookings,
+          payments: parsed.payments || [],
+          qrSettings: { ...DEFAULT_QR_SETTINGS, ...(parsed.qrSettings || {}) },
+          settings: { ...DEFAULT_WEBSITE_SETTINGS, ...(parsed.settings || {}), platformFee: 0 },
+          auditLogs: parsed.auditLogs || []
+        };
+        if (missingFleet.length > 0) {
+          saveDatabase(dbInstance);
+        }
+        return dbInstance;
       }
-      return dbInstance;
+    } catch (err) {
+      console.error(`Error reading database file ${candidate}:`, err);
     }
-  } catch (err) {
-    console.error("Error reading database file, initializing defaults:", err);
   }
 
   const initialDb: ChandanStoreDatabase = {
@@ -114,7 +118,13 @@ function loadDatabase(): ChandanStoreDatabase {
 
 function saveDatabase(db: ChandanStoreDatabase) {
   try {
-    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf-8");
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const serialized = JSON.stringify(db, null, 2);
+    fs.writeFileSync(DB_TMP_FILE, serialized, "utf-8");
+    fs.renameSync(DB_TMP_FILE, DB_FILE);
+    fs.writeFileSync(DB_BACKUP_FILE, serialized, "utf-8");
   } catch (err) {
     console.error("Error saving database file:", err);
   }
@@ -1132,7 +1142,9 @@ app.post("/api/rush/auth/register", (req: Request, res: Response) => {
       success: true,
       message: 'Account registered successfully',
       user: result.user,
-      token: result.token
+      token: result.token,
+      syncVerifier: (result as any).syncVerifier,
+      dashboardData: financialStore.getUserData(result.user.id)
     });
   } catch (err: any) {
     const errorMsg = err?.message || 'Registration failed. Please check your credentials.';
@@ -1147,10 +1159,55 @@ app.post("/api/rush/auth/register", (req: Request, res: Response) => {
   }
 });
 
-// 2. Unified Sign In: Authenticate Existing User or Auto-Register New User
+// 1a. Check if mobile number exists on server (used before auto-registering to check Cloud Firestore backup if cold-started)
+app.get("/api/rush/auth/exists/:mobile", (req: Request, res: Response) => {
+  const cleanMobile = (req.params.mobile || '').toString().replace(/\D/g, '');
+  res.json({
+    success: true,
+    exists: financialStore.hasMobile(cleanMobile)
+  });
+});
+
+// 1b. Issue Secure Server Code Challenge
+app.post("/api/rush/auth/server-code", (req: Request, res: Response) => {
+  try {
+    const { mobile } = req.body;
+    const cleanMobile = (mobile || '').toString().replace(/\D/g, '');
+    if (cleanMobile.length < 10) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+    }
+    const result = financialStore.issueSecureServerCode(cleanMobile);
+    res.json({
+      success: true,
+      ...result
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to generate Secure Server Code.' });
+  }
+});
+
+// 1c. Verify Secure Server Code Challenge -> returns one-time verificationToken
+app.post("/api/rush/auth/verify-server-code", (req: Request, res: Response) => {
+  try {
+    const { mobile, challengeId, code } = req.body;
+    const cleanMobile = (mobile || '').toString().replace(/\D/g, '');
+    if (cleanMobile.length < 10 || !challengeId || !code) {
+      return res.status(400).json({ error: 'Mobile number, challenge ID, and Secure Server Code are required.' });
+    }
+    const result = financialStore.verifySecureServerCode(cleanMobile, String(challengeId), String(code));
+    res.json({
+      success: true,
+      ...result
+    });
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Invalid or expired Secure Server Code.' });
+  }
+});
+
+// 2. Unified Sign In: Authenticate Existing User (with Firestore cold-start backup restore) or Auto-Register New User
 app.post("/api/rush/auth/login", (req: Request, res: Response) => {
   try {
-    const { mobile, password, fullName, referralCode } = req.body;
+    const { mobile, password, fullName, referralCode, verificationToken, firestoreBackup } = req.body;
     if (!mobile || !password) {
       return res.status(400).json({ error: 'Mobile number and password are required.' });
     }
@@ -1160,11 +1217,17 @@ app.post("/api/rush/auth/login", (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
     }
 
+    if (!verificationToken || typeof verificationToken !== 'string') {
+      return res.status(401).json({ error: 'Secure Server Code verification is required before signing in.' });
+    }
+    financialStore.consumeServerVerificationToken(cleanMobile, verificationToken);
+
     const result = financialStore.loginOrRegisterUser({
       mobile: cleanMobile,
       password: password.toString(),
       fullName,
-      referralCode
+      referralCode,
+      firestoreBackup
     });
 
     // If new user was created and Supabase is configured, record in Supabase
@@ -1182,16 +1245,23 @@ app.post("/api/rush/auth/login", (req: Request, res: Response) => {
       }).catch(() => {});
     }
 
+    const dashboardData = financialStore.getUserData(result.user.id);
+
     res.json({
       success: true,
       message: result.isNewUser ? 'Account created and signed in successfully' : 'Signed in successfully',
       user: result.user,
       token: result.token,
-      isNewUser: result.isNewUser
+      isNewUser: result.isNewUser,
+      syncVerifier: result.syncVerifier,
+      dashboardData
     });
   } catch (err: any) {
     const errorMsg = err?.message || 'Authentication failed. Please verify your credentials.';
-    const isCredentialsError = errorMsg.includes('Incorrect password') || errorMsg.includes('Invalid credentials');
+    const isCredentialsError =
+      errorMsg.includes('Incorrect password') ||
+      errorMsg.includes('Invalid credentials') ||
+      errorMsg.includes('Secure Server Code');
     res.status(isCredentialsError ? 401 : 400).json({ error: errorMsg });
   }
 });
@@ -1204,6 +1274,22 @@ app.get("/api/rush/user/dashboard", requireRushUser, (req: Request, res: Respons
     success: true,
     data
   });
+});
+
+// 3b. Merge any missing historical records from Cloud Firestore into server store
+app.post("/api/rush/user/sync-backup", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const { firestoreBackup } = req.body || {};
+    const result = financialStore.mergeFirestoreBackupForUser(user.profile.id, firestoreBackup);
+    res.json({
+      success: true,
+      mergedCount: result.mergedCount,
+      data: result.data
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to merge backup' });
+  }
 });
 
 // 4. Logout Session (Graceful: clears server session if present, always succeeds)
@@ -1232,15 +1318,17 @@ app.post("/api/rush/user/pin", requireRushUser, (req: Request, res: Response) =>
   }
 });
 
-// 5.5 Update User Settlement UPI ID & Bank Account
+// 5.5 Update User Settlement UPI ID, Bank Account & Saved Wallets List
 app.post("/api/rush/user/wallet-settings", requireRushUser, (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
-    const { upiId, upiHolderName, bankAccount } = req.body;
+    const { upiId, upiHolderName, bankAccount, savedWallets, deleteWalletId } = req.body;
     const updatedProfile = financialStore.updateUserSettlementWallet(user.profile.id, {
       upiId,
       upiHolderName,
-      bankAccount
+      bankAccount,
+      savedWallets,
+      deleteWalletId
     });
     res.json({
       success: true,
@@ -1252,11 +1340,27 @@ app.post("/api/rush/user/wallet-settings", requireRushUser, (req: Request, res: 
   }
 });
 
+app.delete("/api/rush/user/wallet-settings/:walletId", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const updatedProfile = financialStore.updateUserSettlementWallet(user.profile.id, {
+      deleteWalletId: req.params.walletId
+    });
+    res.json({
+      success: true,
+      message: 'Settlement wallet removed from server!',
+      profile: updatedProfile
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to delete wallet details' });
+  }
+});
+
 // 6. Create Buy Order (INR -> Units)
 app.post("/api/rush/orders/buy", requireRushUser, (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
-    const { amountInr, paymentMethod, notes } = req.body;
+    const { amountInr, paymentMethod, notes, planLevel } = req.body;
     if (!amountInr || Number(amountInr) <= 0) {
       return res.status(400).json({ error: 'Valid purchase amount in INR is required.' });
     }
@@ -1265,16 +1369,33 @@ app.post("/api/rush/orders/buy", requireRushUser, (req: Request, res: Response) 
       userId: user.profile.id,
       inrAmountPaise: Math.round(Number(amountInr) * 100),
       paymentMethod: paymentMethod || 'upi_qr',
-      notes
+      notes,
+      planLevel
     });
 
     res.status(201).json({
       success: true,
       message: 'Buy order created successfully',
-      order
+      order,
+      serverNow: new Date().toISOString()
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to create buy order' });
+  }
+});
+
+// 6.5 Auto-Fail Buy Order if Fixed 5-Minute UTR Window Expires
+app.post("/api/rush/orders/:id/expire", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const order = financialStore.expireBuyOrderIfTimedOut(req.params.id, user.profile.id);
+    res.json({
+      success: true,
+      order,
+      failed: order.status === 'failed'
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to expire order' });
   }
 });
 
@@ -1331,6 +1452,52 @@ app.post("/api/rush/withdrawals/create", requireRushUser, (req: Request, res: Re
   }
 });
 
+// 8.1 Quick Request Withdrawal from Saved Wallet (Amount > 100 and < Balance, 7-Min Timer -> Fail)
+app.post("/api/rush/withdrawals/quick-request", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const { amountInr, payoutMethod, destinationAccount } = req.body;
+
+    if (!amountInr || Number(amountInr) <= 100) {
+      return res.status(400).json({ error: 'Withdrawal amount must be above ₹100.' });
+    }
+    if (!destinationAccount || !destinationAccount.accountHolderName) {
+      return res.status(400).json({ error: 'Destination payout account details are required.' });
+    }
+
+    const withdrawal = financialStore.createQuickRequestWithdrawal({
+      userId: user.profile.id,
+      amountInr: Number(amountInr),
+      payoutMethod: payoutMethod || 'upi',
+      destinationAccount
+    });
+
+    res.status(201).json({
+      success: true,
+      message: `Withdrawal request for ₹${Number(amountInr).toFixed(2)} created!`,
+      withdrawal,
+      serverNow: new Date().toISOString()
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to submit withdrawal request' });
+  }
+});
+
+// 8.2 Auto-Fail Withdrawal Request after 7-Minute Window Expires
+app.post("/api/rush/withdrawals/:id/expire", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const withdrawal = financialStore.expireWithdrawalIfTimedOut(req.params.id, user.profile.id);
+    res.json({
+      success: true,
+      withdrawal,
+      failed: withdrawal.status === 'failed'
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to expire withdrawal request' });
+  }
+});
+
 // 8.5 Claim 1st Deposit Bonus (₹150)
 app.post("/api/rush/user/claim-first-deposit", requireRushUser, (req: Request, res: Response) => {
   try {
@@ -1344,6 +1511,107 @@ app.post("/api/rush/user/claim-first-deposit", requireRushUser, (req: Request, r
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to claim reward' });
+  }
+});
+
+// 8.6 7-Day Task Progress & Reward Claim (Complete 10 orders daily x 7 consecutive days -> ₹700, ₹100/day)
+app.get("/api/rush/user/task", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const taskProgress = financialStore.getUserTaskProgress(user.profile.id);
+    res.json({ success: true, taskProgress });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load task progress' });
+  }
+});
+
+app.post("/api/rush/user/task/claim", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const result = financialStore.claimSevenDayTaskReward(user.profile.id);
+    res.json({
+      success: true,
+      message: '🎉 ₹700 7-Day Task Reward (₹100/day) credited to your wallet balance!',
+      rewardPaise: result.rewardPaise,
+      newBalancePaise: result.newBalancePaise,
+      taskProgress: result.taskProgress
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to claim 7-day task reward' });
+  }
+});
+
+// 8.7 Order Completion Reward System (10/20/30/40/50 verified orders -> ₹10/₹20/₹30/₹40/₹100)
+app.get("/api/rush/user/order-rewards", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const orderRewards = financialStore.getUserOrderRewards(user.profile.id);
+    res.json({ success: true, orderRewards });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to fetch order rewards' });
+  }
+});
+
+app.post("/api/rush/user/order-rewards/claim", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const milestoneId = String(req.body?.milestoneId || '').trim();
+    if (!milestoneId) {
+      res.status(400).json({ error: 'Milestone ID is required' });
+      return;
+    }
+    const result = financialStore.claimOrderMilestoneReward(user.profile.id, milestoneId);
+    res.json({
+      success: true,
+      message: `🎉 ₹${result.rewardInr} Order Completion Reward credited to your wallet balance!`,
+      milestoneId: result.milestoneId,
+      rewardPaise: result.rewardPaise,
+      rewardInr: result.rewardInr,
+      newBalancePaise: result.newBalancePaise,
+      orderRewards: result.orderRewards
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to claim order reward' });
+  }
+});
+
+// 8.8 Daily Login Monthly Reward (₹10/day if user completed >= 1 order on that day)
+app.get("/api/rush/user/daily-login", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const dailyLogin = financialStore.getUserDailyLoginStatus(user.profile.id);
+    res.json({ success: true, dailyLogin });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to fetch daily login calendar' });
+  }
+});
+
+app.post("/api/rush/user/daily-login/claim", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const result = financialStore.claimDailyLoginReward(user.profile.id);
+    res.json({
+      success: true,
+      message: '🎉 ₹10 Daily Login Reward credited to your wallet balance!',
+      rewardPaise: result.rewardPaise,
+      rewardInr: result.rewardInr,
+      dateKey: result.dateKey,
+      newBalancePaise: result.newBalancePaise,
+      dailyLogin: result.dailyLogin
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to claim daily login reward' });
+  }
+});
+
+// 8.9 Unified Buy RP & Sell RP Order History for Logged-in User
+app.get("/api/rush/user/orders", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const orders = financialStore.getUserUnifiedOrders(user.profile.id);
+    res.json({ success: true, orders });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to fetch orders' });
   }
 });
 
@@ -1420,7 +1688,7 @@ app.post("/api/rush/admin/users/:id/adjust-wallet", requireAdmin, (req: Request,
       return res.status(400).json({ error: 'Adjustment reason is required for immutable audit compliance' });
     }
     const result = financialStore.adjustUserWallet(req.params.id, deltaPaise, reason.trim(), adminName || 'SuperAdmin');
-    res.json({ success: true, ...result });
+    res.json({ success: true, ...result, userSnapshot: financialStore.getUserData(req.params.id) });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to adjust user wallet' });
   }
@@ -1441,7 +1709,12 @@ app.post("/api/rush/admin/buy-orders/:id/approve", requireAdmin, (req: Request, 
   try {
     const { utr, adminName } = req.body;
     const order = financialStore.approveBuyOrder(req.params.id, utr, adminName || 'SuperAdmin');
-    res.json({ success: true, message: 'Buy RP order approved and wallet credited', order });
+    res.json({
+      success: true,
+      message: 'Buy RP order approved and wallet credited',
+      order,
+      userSnapshot: financialStore.getUserData(order.userId)
+    });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to approve buy order' });
   }
@@ -1468,15 +1741,20 @@ app.get("/api/rush/admin/sell-orders", requireAdmin, (_req: Request, res: Respon
   }
 });
 
-// Sell RP Management: Process / Approve / Reject Payouts
+// Sell RP Management: Process / Approve / Fail / Reject Payouts
 app.post("/api/rush/admin/sell-orders/:id/process", requireAdmin, (req: Request, res: Response) => {
   try {
     const { status, reason, providerRef, adminName } = req.body;
-    if (!status || !['processing', 'completed', 'rejected'].includes(status)) {
-      return res.status(400).json({ error: 'Status must be processing, completed or rejected' });
+    if (!status || !['processing', 'completed', 'failed', 'rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Status must be processing, completed, failed or rejected' });
     }
     const withdrawal = financialStore.processWithdrawal(req.params.id, status, reason, providerRef, adminName || 'SuperAdmin');
-    res.json({ success: true, message: `Sell RP request set to ${status}`, withdrawal });
+    res.json({
+      success: true,
+      message: `Sell RP request set to ${status}`,
+      withdrawal,
+      userSnapshot: financialStore.getUserData(withdrawal.userId)
+    });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to process sell order' });
   }
@@ -1486,7 +1764,7 @@ app.post("/api/rush/admin/sell-orders/:id/process", requireAdmin, (req: Request,
 app.post("/api/rush/admin/withdrawals/:id/review", requireAdmin, (req: Request, res: Response) => {
   try {
     const { action, reason, providerRef } = req.body;
-    const status = action === 'approve' ? 'completed' : 'rejected';
+    const status = action === 'approve' ? 'completed' : action === 'fail' ? 'failed' : 'rejected';
     const result = financialStore.processWithdrawal(req.params.id, status, reason, providerRef);
     res.json({
       success: true,
@@ -1767,7 +2045,7 @@ app.post("/api/admin/login", (req: Request, res: Response) => {
       credential === "7549545333");
 
   if (!isAuthorized) {
-    return res.status(401).json({ error: "Invalid admin password. Please enter razypay@admin" });
+    return res.status(401).json({ error: "Invalid admin password." });
   }
 
   const token = `adm_${crypto.randomBytes(24).toString("hex")}`;
@@ -2138,9 +2416,63 @@ async function startServer() {
   }
 
   if (process.env.NODE_ENV !== "production") {
+    // Serve a clean no-WebSocket /@vite/client shim before vite.middlewares so Cloud Run proxy never hits ws:24678 closed errors
+    app.get("/@vite/client", (_req: Request, res: Response) => {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.send(`
+const sheetsMap = new Map();
+if ("document" in globalThis) {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+}
+export function updateStyle(id, content) {
+  if (typeof document === "undefined") return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style && typeof document !== "undefined") {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {}
+  };
+}
+export function injectQuery(url) {
+  return url;
+}
+export class ErrorOverlay {
+  constructor() {}
+}
+`);
+    });
+
     const { createServer: createViteDevServer } = await import("vite");
     const vite = await createViteDevServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: "spa"
     });
     app.use(vite.middlewares);

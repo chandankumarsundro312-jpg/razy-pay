@@ -5,6 +5,19 @@ export type UserRole = 'user' | 'merchant' | 'admin' | 'superadmin';
 export type AccountStatus = 'pending_verification' | 'active' | 'suspended' | 'locked' | 'blocked';
 export type KycStatus = 'not_submitted' | 'pending' | 'verified' | 'rejected';
 
+export interface RegisteredSettlementWallet {
+  id: string;
+  type: 'upi' | 'bank';
+  title: string;
+  accountIdentifier: string;
+  holderName: string;
+  provider?: 'phonepe' | 'paytm' | 'navi' | 'gpay' | 'bank';
+  bankName?: string;
+  ifsc?: string;
+  isDefault?: boolean;
+  createdAt: string;
+}
+
 export interface UserProfile {
   id: string;
   mobile: string;
@@ -26,6 +39,7 @@ export interface UserProfile {
     bankName?: string;
     holderName?: string;
   };
+  savedWallets?: RegisteredSettlementWallet[];
   createdAt: string;
   lastLoginAt?: string;
   twoFactorEnabled: boolean;
@@ -42,7 +56,7 @@ export interface WalletBalances {
   updatedAt: string;
 }
 
-export type OrderStatus = 'pending' | 'under_review' | 'approved' | 'rejected' | 'cancelled';
+export type OrderStatus = 'pending' | 'under_review' | 'approved' | 'rejected' | 'failed' | 'cancelled';
 export type OrderType = 'buy' | 'deposit';
 
 export interface BuyOrder {
@@ -66,6 +80,7 @@ export interface BuyOrder {
   reviewedBy?: string;
   createdAt: string;
   updatedAt: string;
+  expiresAt?: string;
   payUnits?: number;
   utrNumber?: string;
   paymentProofUrl?: string;
@@ -74,7 +89,7 @@ export interface BuyOrder {
   rejectedReason?: string;
 }
 
-export type PayoutStatus = 'pending' | 'under_review' | 'processing' | 'completed' | 'rejected' | 'cancelled';
+export type PayoutStatus = 'pending' | 'under_review' | 'processing' | 'completed' | 'rejected' | 'failed' | 'cancelled';
 export type PayoutMethod = 'upi' | 'bank_neft' | 'imps';
 
 export interface SellWithdrawRequest {
@@ -102,6 +117,8 @@ export interface SellWithdrawRequest {
   reviewedBy?: string;
   createdAt: string;
   updatedAt: string;
+  expiresAt?: string;
+  isQuickRequest?: boolean;
   payUnits?: number;
   payoutPaise?: number;
   payoutType?: 'upi' | 'bank';
@@ -119,6 +136,9 @@ export type LedgerEntryType =
   | 'SELL_REFUND'
   | 'REFERRAL_REWARD'
   | 'FIRST_DEPOSIT_REWARD'
+  | 'TASK_REWARD'
+  | 'ORDER_MILESTONE_REWARD'
+  | 'DAILY_LOGIN_REWARD'
   | 'FEE_DEBIT'
   | 'ADMIN_ADJUSTMENT';
 
@@ -269,5 +289,101 @@ export interface AdminAuditLog {
   details: string;
   ipAddress?: string;
   timestamp: string;
+}
+
+export interface DailyTaskDayProgress {
+  day: number;
+  completed: boolean;
+  date?: string;
+  ordersCompleted: number;
+  rpPurchased: number;
+}
+
+export interface TaskProgressStatus {
+  taskId: string;
+  title: string;
+  requiredOrdersPerDay: number;
+  requiredRpPerDay: number;
+  requiredDays: number;
+  dailyRewardInr: number;
+  rewardInr: number;
+  rewardPaise: number;
+  completedDays: number;
+  consecutiveStreak: number;
+  isCompleted: boolean;
+  isClaimed: boolean;
+  claimedAt?: string;
+  todayCompleted: boolean;
+  todayOrdersCompleted: number;
+  todayRpPurchased: number;
+  days: DailyTaskDayProgress[];
+}
+
+export interface UnifiedOrderRecord {
+  id: string;
+  orderType: 'Buy RP' | 'Sell RP';
+  rawType: 'buy' | 'sell';
+  rpAmount: number;
+  inrAmountPaise: number;
+  status: 'Pending' | 'Completed' | 'Failed' | 'Rejected';
+  rawStatus: string;
+  createdAt: string;
+  updatedAt: string;
+  reference?: string;
+  reason?: string;
+}
+
+export interface OrderMilestoneItem {
+  id: string;
+  targetOrders: number;
+  rewardInr: number;
+  rewardPaise: number;
+  unlocked: boolean;
+  claimed: boolean;
+  claimedAt?: string;
+  progressPercent: number;
+}
+
+export interface OrderRewardsStatus {
+  completedOrdersCount: number;
+  maxOrdersTarget: number;
+  totalClaimedInr: number;
+  claimableCount: number;
+  milestones: OrderMilestoneItem[];
+}
+
+export interface DailyLoginDayItem {
+  day: number;
+  dateKey: string;
+  weekday: number;
+  ordersCompleted: number;
+  isToday: boolean;
+  isPast: boolean;
+  isFuture: boolean;
+  claimed: boolean;
+  claimedAt?: string;
+  canClaim: boolean;
+  rewardInr: number;
+}
+
+export interface DailyLoginStatus {
+  monthKey: string;
+  monthLabel: string;
+  year: number;
+  month: number;
+  daysInMonth: number;
+  firstDayOfWeek: number;
+  todayDateKey: string;
+  todayDay: number;
+  dailyRewardInr: number;
+  requiredOrdersPerDay: number;
+  todayOrdersCompleted: number;
+  todayEligible: boolean;
+  todayClaimed: boolean;
+  claimedDaysThisMonth: number;
+  totalEarnedThisMonthInr: number;
+  totalClaimedAllTimeInr: number;
+  currentStreak: number;
+  days: DailyLoginDayItem[];
 }
 

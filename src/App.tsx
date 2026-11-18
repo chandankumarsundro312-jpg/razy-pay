@@ -33,10 +33,17 @@ import { USER_NAV_GROUPS, ADMIN_NAV_GROUPS, NavItem, buildUserNavGroups } from '
 import { IPHONE_GENERATION_FILTERS, COMPREHENSIVE_PHONE_FLEET } from './data/phoneFleet';
 import {
   fetchPhonesFromFirestore,
+  fetchFullUserBackupFromFirestore,
+  syncAllUserDataToFirestore,
   syncUserToFirestore,
   syncOrderToFirestore,
   syncWithdrawalToFirestore,
-  syncLedgerToFirestore
+  syncLedgerToFirestore,
+  syncOrderRewardClaimToFirestore,
+  syncTaskClaimToFirestore,
+  syncDailyLoginToFirestore,
+  syncReferralToFirestore,
+  syncPlatformSettingsToFirestore
 } from './lib/firestoreService';
 import { saveUserToSupabase, isSupabaseConfigured } from './lib/supabase';
 import { RushLanding } from './components/rushpay/RushLanding';
@@ -44,7 +51,19 @@ import { RushDashboard } from './components/rushpay/RushDashboard';
 import { RushAuthModal } from './components/rushpay/RushAuthModal';
 import { RazyPayAdminDashboard } from './components/rushpay/RazyPayAdminDashboard';
 import { rushApi } from './utils/rushApi';
-import { UserProfile, WalletBalances, BuyOrder, SellWithdrawRequest, LedgerEntry, ExchangeRateConfig, RushPayPlatformConfig } from './types/rushpay';
+import {
+  UserProfile,
+  WalletBalances,
+  BuyOrder,
+  SellWithdrawRequest,
+  LedgerEntry,
+  ExchangeRateConfig,
+  RushPayPlatformConfig,
+  OrderRewardsStatus,
+  TaskProgressStatus,
+  DailyLoginStatus,
+  UnifiedOrderRecord
+} from './types/rushpay';
 import {
   Smartphone,
   Search,
@@ -117,6 +136,10 @@ export function App() {
     recentOrders: BuyOrder[];
     recentWithdrawals: SellWithdrawRequest[];
     recentLedger: LedgerEntry[];
+    orderRewards?: OrderRewardsStatus;
+    taskProgress?: TaskProgressStatus;
+    dailyLogin?: DailyLoginStatus;
+    unifiedOrders?: UnifiedOrderRecord[];
     teamStats?: {
       totalInvites: number;
       totalEarnedPaise: number;
@@ -163,6 +186,9 @@ export function App() {
     }
   });
 
+  const restoredUserIdsRef = useRef<Set<string>>(new Set());
+  const pendingVerifierRef = useRef<{ verifierSalt: string; verifierHash: string } | undefined>(undefined);
+
   const loadRushData = useCallback(async () => {
     try {
       const publicInfo = await rushApi.getPublicInfo();
@@ -170,13 +196,33 @@ export function App() {
 
       if (rushApi.getToken()) {
         try {
-          const d = await rushApi.getDashboardData();
+          let d = await rushApi.getDashboardData();
+
+          // Once per user session, pull any older/missing records from Cloud Firestore and merge into server store
+          if (d?.profile?.id && !restoredUserIdsRef.current.has(d.profile.id)) {
+            restoredUserIdsRef.current.add(d.profile.id);
+            try {
+              const fsBackup = await fetchFullUserBackupFromFirestore(d.profile.id, d.profile.mobile);
+              if (fsBackup) {
+                const syncRes = await rushApi.syncBackupFromFirestore(fsBackup);
+                if (syncRes?.data) {
+                  d = syncRes.data;
+                }
+              }
+            } catch {
+              // Silent fallback if Firestore is unreachable
+            }
+          }
+
           setRushDashboardData(d);
           setRushUser(d.profile);
 
-          // Permanently sync User, Wallet, Orders, and Ledger to Cloud Firestore & Supabase Backend
+          // Permanently sync User, Wallet, Orders, Withdrawals, Ledger, Referrals & Rewards to Cloud Firestore & Supabase Backend
           try {
-            syncUserToFirestore({ profile: d.profile, wallet: d.wallet });
+            const verifier = pendingVerifierRef.current;
+            pendingVerifierRef.current = undefined;
+            syncAllUserDataToFirestore(d, verifier).catch(() => {});
+
             if (isSupabaseConfigured()) {
               saveUserToSupabase({
                 id: d.profile.id,
@@ -190,23 +236,17 @@ export function App() {
                 createdAt: d.profile.createdAt
               }).catch(() => {});
             }
-
-            if (Array.isArray(d.recentOrders)) {
-              d.recentOrders.forEach((o) => syncOrderToFirestore(o));
-            }
-            if (Array.isArray(d.recentWithdrawals)) {
-              d.recentWithdrawals.forEach((w) => syncWithdrawalToFirestore(w));
-            }
-            if (Array.isArray(d.recentLedger)) {
-              d.recentLedger.forEach((l) => syncLedgerToFirestore(l));
-            }
           } catch (syncErr) {
             console.warn('Background sync note:', syncErr);
           }
         } catch (tokenErr: any) {
           console.warn('Dashboard fetch warning:', tokenErr);
           // Only clear session if explicitly rejected with 401 Unauthorized from server
-          if (tokenErr?.message?.includes('Session expired') || tokenErr?.message?.includes('Authentication required')) {
+          if (
+            !rushApi.getToken() ||
+            tokenErr?.message?.includes('Session expired') ||
+            tokenErr?.message?.includes('Authentication required')
+          ) {
             rushApi.clearSession();
             setRushUser(null);
             setRushDashboardData(null);
@@ -1070,6 +1110,10 @@ export function App() {
             recentOrders={rushDashboardData.recentOrders}
             recentWithdrawals={rushDashboardData.recentWithdrawals}
             recentLedger={rushDashboardData.recentLedger}
+            orderRewards={rushDashboardData.orderRewards}
+            taskProgress={rushDashboardData.taskProgress}
+            dailyLogin={rushDashboardData.dailyLogin}
+            unifiedOrders={rushDashboardData.unifiedOrders || []}
             rates={rushDashboardData.rates}
             config={rushDashboardData.config}
             teamStats={rushDashboardData.teamStats}
@@ -1080,6 +1124,8 @@ export function App() {
             }}
             onLogout={async () => {
               await rushApi.logout();
+              restoredUserIdsRef.current.clear();
+              pendingVerifierRef.current = undefined;
               setRushUser(null);
               setRushDashboardData(null);
               showToast('Logged out of RAZY PAY');
@@ -1106,9 +1152,16 @@ export function App() {
             mode={rushAuthMode}
             onClose={() => setRushAuthOpen(false)}
             onSwitchMode={(m) => setRushAuthMode(m)}
-            onSuccess={(user) => {
+            onSuccess={(user, loginRes) => {
               setRushAuthOpen(false);
               setRushUser(user);
+              if (loginRes?.syncVerifier) {
+                pendingVerifierRef.current = loginRes.syncVerifier;
+              }
+              if (loginRes?.dashboardData) {
+                setRushDashboardData(loginRes.dashboardData);
+                syncAllUserDataToFirestore(loginRes.dashboardData, loginRes.syncVerifier).catch(() => {});
+              }
               loadRushData();
               showToast(`Welcome to RAZY PAY, ${user.fullName}!`);
             }}

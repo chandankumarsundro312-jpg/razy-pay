@@ -14,7 +14,7 @@
         "failedPinAttempts": 0,
         "createdAt": "2026-10-21T16:49:40.004Z",
         "twoFactorEnabled": false,
-        "lastLoginAt": "2026-11-11T14:54:29.112Z",
+        "lastLoginAt": "2026-11-13T04:43:01.838Z",
         "upiId": "9876543210@paytm",
         "upiHolderName": "Vikram Malhotra"
       },
@@ -28,7 +28,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 50000,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 15000,
+        "totalEarnedPaise": 3600,
         "updatedAt": "2026-11-11T14:47:14.485Z"
       }
     },
@@ -46,9 +46,20 @@
         "failedPinAttempts": 0,
         "createdAt": "2026-10-24T12:55:26.342Z",
         "twoFactorEnabled": false,
-        "lastLoginAt": "2026-11-11T14:41:08.182Z",
+        "lastLoginAt": "2026-11-18T05:23:46.721Z",
         "upiId": "9942064299@okaxis",
-        "upiHolderName": "Vip"
+        "upiHolderName": "Vip",
+        "savedWallets": [
+          {
+            "id": "wallet_upi_usr_3cb3b331440afa06",
+            "type": "upi",
+            "title": "Primary UPI Wallet",
+            "accountIdentifier": "9942064299@okaxis",
+            "holderName": "Vip",
+            "isDefault": true,
+            "createdAt": "2026-10-24T12:55:26.342Z"
+          }
+        ]
       },
       "passwordHash": "7c7041538da87e2238ab61a08c27799acfa6a43a9d8cbacde87b855fd40db0dc5acf4d6744ef18128c11e2b3779b8b255565115c21f3074139dd3a89cf716ddf",
       "salt": "14df1fa634915383f4c5d22ff5c822a4",
@@ -87,7 +98,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 42500,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 0,
+        "totalEarnedPaise": 2550,
         "updatedAt": "2026-10-27T02:41:13.614Z"
       },
       "pinHash": "bfa4009ee1c2e754ee42ee02b9c825f58648536866c2d40b49bb65823ee3560f37b7a6ca5f2eb82f02d186176ccde0f16465fabe924375bd98b51010f1a4b480",
@@ -116,7 +127,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 100000,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 0,
+        "totalEarnedPaise": 6000,
         "updatedAt": "2026-10-27T02:41:24.952Z"
       },
       "pinHash": "eeb92eb84cf5fcaa23981b76bac7a50e266b0caeaf6937b9748b884460bb93edbcad727c1f4ee2a112c79e5eed66a4410cadd2552cb2da0fbf5b328d980a7f4e",
@@ -140,13 +151,13 @@
       "passwordHash": "67352d3c68a0002bf10c0f756e9c6ca7aa5cf607650548919794e23bcce95f9922a43d4bfd501168e656aff34ba8b41e38a46d8454783b31a9b8a668bdb16468",
       "salt": "27f4e49407799b1b3880f5f22de2e16e",
       "wallet": {
-        "availablePaise": 56275,
-        "inReviewPaise": 54725,
+        "availablePaise": 111000,
+        "inReviewPaise": 0,
         "escrowPaise": 0,
         "totalDepositedPaise": 100000,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 0,
-        "updatedAt": "2026-10-27T02:41:31.624Z"
+        "totalEarnedPaise": 6000,
+        "updatedAt": "2026-11-18T05:23:47.088Z"
       },
       "pinHash": "bdcb2c2bfef48069047ff27129c964e15fbd91a8cde81177571466421dac5c2d526aa567e7dfbe97a773e907ca9388449d58cc279043e5a4f9b38422706b3c11",
       "pinSalt": "3261784478b5d2b1c4f49a5530857057"
@@ -174,7 +185,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 52500,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 0,
+        "totalEarnedPaise": 3150,
         "updatedAt": "2026-10-27T02:58:27.769Z"
       }
     },
@@ -201,7 +212,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-28T07:17:16.728Z"
       }
     },
@@ -228,7 +239,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-28T07:28:45.949Z"
       }
     },
@@ -256,7 +267,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-28T07:56:40.178Z"
       }
     },
@@ -284,7 +295,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-28T08:16:23.408Z"
       }
     },
@@ -311,7 +322,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-28T08:54:37.278Z"
       }
     },
@@ -338,7 +349,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-29T01:58:38.122Z"
       }
     },
@@ -365,7 +376,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-29T01:58:51.247Z"
       }
     },
@@ -392,7 +403,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-29T01:59:11.088Z"
       }
     },
@@ -419,7 +430,7 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-10-29T01:59:32.899Z"
       }
     },
@@ -447,8 +458,196 @@
         "escrowPaise": 0,
         "totalDepositedPaise": 0,
         "totalWithdrawnPaise": 0,
-        "totalEarnedPaise": 5000,
+        "totalEarnedPaise": 0,
         "updatedAt": "2026-11-11T12:41:44.917Z"
+      }
+    },
+    "RP-ADMIN": {
+      "profile": {
+        "id": "RP-ADMIN",
+        "mobile": "7549545333",
+        "email": "7549545333@user.razypay.network",
+        "fullName": "XYR PAY Super Admin",
+        "role": "admin",
+        "accountStatus": "active",
+        "kycStatus": "verified",
+        "referralCode": "RP-5333E515",
+        "upiId": "admin@rushpay",
+        "upiHolderName": "XYR PAY Super Admin",
+        "savedWallets": [
+          {
+            "id": "wallet_upi_RP-ADMIN",
+            "type": "upi",
+            "title": "Primary UPI Wallet",
+            "accountIdentifier": "admin@rushpay",
+            "holderName": "XYR PAY Super Admin",
+            "isDefault": true,
+            "createdAt": "2026-08-29T08:06:14.651Z"
+          }
+        ],
+        "hasPin": false,
+        "failedPinAttempts": 0,
+        "createdAt": "2026-08-29T08:06:14.651Z",
+        "twoFactorEnabled": false
+      },
+      "passwordHash": "486a83d6da1c17b94b3c58a47c1c2bfff1bde9e961d0c5ad821c57151fd7491c1bb3ae81ddcddd2d2ea637c59e5d6f4e5682bb9ac697e2fc666f1d3b2e2d94e9",
+      "salt": "c315862226144d5093a10ff73d1423aa",
+      "syncSalt": "b877e57be5e11a0428f24843ad6d9e6e",
+      "syncVerifierHash": "682a15fee9f415f8a5ee3c046ae805dd03889a823c9a92b58a173abff0afdca3",
+      "wallet": {
+        "availablePaise": 8500000,
+        "inReviewPaise": 0,
+        "escrowPaise": 0,
+        "totalDepositedPaise": 0,
+        "totalWithdrawnPaise": 0,
+        "totalEarnedPaise": 642000,
+        "updatedAt": "2026-08-29T08:06:14.651Z"
+      }
+    },
+    "RP-42825": {
+      "profile": {
+        "id": "RP-42825",
+        "mobile": "9123456780",
+        "email": "9123456780@user.razypay.network",
+        "fullName": "New Tester",
+        "role": "user",
+        "accountStatus": "active",
+        "kycStatus": "verified",
+        "referralCode": "RP-6780E291",
+        "hasPin": false,
+        "failedPinAttempts": 0,
+        "createdAt": "2026-09-28T08:34:03.892Z",
+        "twoFactorEnabled": false
+      },
+      "passwordHash": "eb8c6b30ec2ce2057be5531a1a3c2ee1d4e0ae838bc5c70d31c24f65492b92e8dce7865c18c1f124853a91e467c3ce7de7eeacbd2d9a2339063bb16cda351140",
+      "salt": "3091bafcd14c138fc16332901bc93b4a",
+      "syncSalt": "ad01bc9d289a978734381f83e9298006",
+      "syncVerifierHash": "f2f78229780dac65e29e04883fbad85ac483a314f3ff2a93fb553b71db2295cf",
+      "wallet": {
+        "availablePaise": 10000,
+        "inReviewPaise": 0,
+        "escrowPaise": 0,
+        "totalDepositedPaise": 0,
+        "totalWithdrawnPaise": 0,
+        "totalEarnedPaise": 0,
+        "updatedAt": "2026-09-28T08:34:03.892Z"
+      }
+    },
+    "RP-32460": {
+      "profile": {
+        "id": "RP-32460",
+        "mobile": "9572918366",
+        "email": "9572918366@user.razypay.network",
+        "fullName": "Vip",
+        "role": "user",
+        "accountStatus": "active",
+        "kycStatus": "verified",
+        "referralCode": "RP-83662A9C",
+        "hasPin": false,
+        "failedPinAttempts": 0,
+        "createdAt": "2026-10-01T09:33:08.622Z",
+        "twoFactorEnabled": false
+      },
+      "passwordHash": "24da115b0fde86cbf338fc09b1ac67e141968a54339296a8cc817dc714b1c279f2b50f9e1137511ffd1e8f38188486b9ffc0b3e603b62220c747d0ce1551df01",
+      "salt": "a14901e9155a693c627fe554f4bbc73b",
+      "syncSalt": "1b3b7698ad6fd5c53340e4b3d7319b5c",
+      "syncVerifierHash": "f1057c8f959f079ae479b40a79a0142a98dfcb1c99ea447a6647f34ab97f7f68",
+      "wallet": {
+        "availablePaise": 5000,
+        "inReviewPaise": 0,
+        "escrowPaise": 0,
+        "totalDepositedPaise": 0,
+        "totalWithdrawnPaise": 0,
+        "totalEarnedPaise": 0,
+        "updatedAt": "2026-10-01T09:33:08.622Z"
+      }
+    },
+    "RP-55378": {
+      "profile": {
+        "id": "RP-55378",
+        "mobile": "9876543219",
+        "email": "9876543219@user.razypay.network",
+        "fullName": "User 3219",
+        "role": "user",
+        "accountStatus": "active",
+        "kycStatus": "verified",
+        "referralCode": "RP-3219A3AD",
+        "hasPin": false,
+        "failedPinAttempts": 0,
+        "createdAt": "2026-10-01T09:51:56.995Z",
+        "twoFactorEnabled": false
+      },
+      "passwordHash": "6a41b9da692b4ce7247a3f2c22e3c0c9b4edd1db61b3acabbc73bc92bb1fd2a22dc7bd0cf3986b4db68bf2b1cc6d2635c2524b84b4e64f1f97c844bc6e82a57d",
+      "salt": "ce18d4c883c4032c2f3069217a6b1c22",
+      "syncSalt": "dc4ed5793d0ae1fdd7eb76874330a2da",
+      "syncVerifierHash": "efae776c22f36bf0e638170640ae826867fb3da3897fa410a17b455563057c7e",
+      "wallet": {
+        "availablePaise": 5000,
+        "inReviewPaise": 0,
+        "escrowPaise": 0,
+        "totalDepositedPaise": 0,
+        "totalWithdrawnPaise": 0,
+        "totalEarnedPaise": 0,
+        "updatedAt": "2026-10-01T09:51:56.995Z"
+      }
+    },
+    "RP-64811": {
+      "profile": {
+        "id": "RP-64811",
+        "mobile": "9999964191",
+        "email": "9999964191@user.razypay.network",
+        "fullName": "Test User",
+        "role": "user",
+        "accountStatus": "active",
+        "kycStatus": "verified",
+        "referralCode": "RP-419154A4",
+        "hasPin": false,
+        "failedPinAttempts": 0,
+        "createdAt": "2026-10-04T03:57:57.794Z",
+        "twoFactorEnabled": false
+      },
+      "passwordHash": "200e5abca04f17afeac74cea0df9312fa9f7cf1ef6a89a212917ea880a217973d63fd42b2b473be534f70c80ab1d9b1362caeb12658e30b6d4eef6a388573b87",
+      "salt": "3409e0e53407f2192799dbcdb9406aef",
+      "syncSalt": "570578a606f00873ef17ecd51c2a2ba1",
+      "syncVerifierHash": "94812cd6f0be7bbff9c41f31dcaa397ee205655365ea885e6e1ba486d2dd8e6f",
+      "wallet": {
+        "availablePaise": 25000,
+        "inReviewPaise": 0,
+        "escrowPaise": 0,
+        "totalDepositedPaise": 0,
+        "totalWithdrawnPaise": 0,
+        "totalEarnedPaise": 0,
+        "updatedAt": "2026-10-04T03:57:57.794Z"
+      }
+    },
+    "RP-11736": {
+      "profile": {
+        "id": "RP-11736",
+        "mobile": "9867370791",
+        "email": "9867370791@user.razypay.network",
+        "fullName": "Verification Tester",
+        "role": "user",
+        "accountStatus": "active",
+        "kycStatus": "verified",
+        "referralCode": "RP-07914BD0",
+        "hasPin": false,
+        "failedPinAttempts": 0,
+        "createdAt": "2026-10-04T04:14:46.348Z",
+        "twoFactorEnabled": false,
+        "lastLoginAt": "2026-11-18T05:30:26.432Z"
+      },
+      "passwordHash": "889e969d8bdb3102c72eae567568e11bc31cb72b65e79ab906b79994fa39b1a376c65d25ad2a9c82a13a2f81c61d28f64675e222ffa4d60d5247b4728dea6285",
+      "salt": "964a49e87fbc19a724d52bf5a5ecf7fb",
+      "syncSalt": "c893677a28942ef91b2d74857bf48a9e",
+      "syncVerifierHash": "68a351b8db6810d5fbb9bce4ca018ee6c1f579abac9bf96d1ba79ad1179ae5dc",
+      "wallet": {
+        "availablePaise": 58300,
+        "inReviewPaise": 0,
+        "escrowPaise": 0,
+        "totalDepositedPaise": 50000,
+        "totalWithdrawnPaise": 0,
+        "totalEarnedPaise": 3300,
+        "updatedAt": "2026-10-04T04:14:46.348Z"
       }
     }
   },
@@ -468,7 +667,13 @@
     "9921115438": "usr_f3a970cf1eca9b26",
     "9952306301": "usr_190182e0496ccb08",
     "9715633690": "usr_7682757f3b2d5c5f",
-    "9123456789": "usr_504cec70aa47c6e5"
+    "9123456789": "usr_504cec70aa47c6e5",
+    "7549545333": "RP-ADMIN",
+    "9123456780": "RP-42825",
+    "9572918366": "RP-32460",
+    "9876543219": "RP-55378",
+    "9999964191": "RP-64811",
+    "9867370791": "RP-11736"
   },
   "referralCodeIndex": {
     "RP-VIKRAM88": "usr_rush_demo_001",
@@ -488,7 +693,16 @@
     "RP-3690D35B": "usr_7682757f3b2d5c5f",
     "RP-6789D16D": "usr_504cec70aa47c6e5",
     "RP-665532D7": "usr_e1b973e4263f76ba",
-    "RP-3344071E": "usr_20f3a49e62ac855e"
+    "RP-3344071E": "usr_20f3a49e62ac855e",
+    "RP-010090B9": "usr_91e8d64c219f3734",
+    "RP-0200B642": "usr_c0a4b22b9c72ccbf",
+    "RP-0300F075": "usr_4fc8cf07f6c0ad03",
+    "RP-5333E515": "RP-ADMIN",
+    "RP-6780E291": "RP-42825",
+    "RP-83662A9C": "RP-32460",
+    "RP-3219A3AD": "RP-55378",
+    "RP-419154A4": "RP-64811",
+    "RP-07914BD0": "RP-11736"
   },
   "orders": [
     {
@@ -541,9 +755,11 @@
       "feePaise": 0,
       "netAmountPaise": 43248,
       "paymentMethod": "upi_qr",
-      "status": "pending",
+      "status": "failed",
       "createdAt": "2026-11-09T16:38:20.630Z",
-      "updatedAt": "2026-11-09T16:38:20.630Z"
+      "updatedAt": "2026-11-18T04:15:09.337Z",
+      "rejectedReason": "UTR not submitted within 5 minutes",
+      "adminReason": "UTR not submitted within 5 minutes"
     },
     {
       "id": "ORD-166169-7879",
@@ -557,9 +773,11 @@
       "feePaise": 0,
       "netAmountPaise": 20988,
       "paymentMethod": "upi_qr",
-      "status": "pending",
+      "status": "failed",
       "createdAt": "2026-10-29T01:59:26.169Z",
-      "updatedAt": "2026-10-29T01:59:26.169Z"
+      "updatedAt": "2026-11-18T04:15:09.337Z",
+      "rejectedReason": "UTR not submitted within 5 minutes",
+      "adminReason": "UTR not submitted within 5 minutes"
     },
     {
       "id": "ORD-095827-9EF0",
@@ -573,9 +791,11 @@
       "feePaise": 0,
       "netAmountPaise": 45156,
       "paymentMethod": "upi_qr",
-      "status": "pending",
+      "status": "failed",
       "createdAt": "2026-10-29T01:58:15.827Z",
-      "updatedAt": "2026-10-29T01:58:15.827Z"
+      "updatedAt": "2026-11-18T04:15:09.337Z",
+      "rejectedReason": "UTR not submitted within 5 minutes",
+      "adminReason": "UTR not submitted within 5 minutes"
     },
     {
       "id": "ORD-907765-BCED",
@@ -674,9 +894,67 @@
       "feePaise": 176,
       "netAmountPaise": 35024,
       "paymentMethod": "razorpay",
-      "status": "pending",
+      "status": "failed",
       "createdAt": "2026-10-23T10:49:29.264Z",
-      "updatedAt": "2026-10-23T10:49:29.264Z"
+      "updatedAt": "2026-11-18T04:15:09.337Z",
+      "rejectedReason": "UTR not submitted within 5 minutes",
+      "adminReason": "UTR not submitted within 5 minutes"
+    },
+    {
+      "id": "TXN-RP-622540",
+      "userId": "RP-11736",
+      "userName": "Verification Tester",
+      "userMobile": "9867370791",
+      "orderType": "buy",
+      "inrAmountPaise": 30000,
+      "rateInrPerUnit": 1,
+      "unitsEstimated": 320,
+      "feePaise": 0,
+      "netAmountPaise": 32000,
+      "paymentMethod": "upi_qr",
+      "status": "failed",
+      "rejectedReason": "Unreadable UTR screenshot",
+      "notes": "Level 1 Claim Payment Proof Submitted • Special Code: 9R52 • Verification in progress",
+      "createdAt": "2026-10-04T04:14:46.466Z",
+      "updatedAt": "2026-10-04T04:14:46.478Z"
+    },
+    {
+      "id": "TXN-RP-292808",
+      "userId": "RP-11736",
+      "userName": "Verification Tester",
+      "userMobile": "9867370791",
+      "orderType": "buy",
+      "inrAmountPaise": 50000,
+      "rateInrPerUnit": 1,
+      "unitsEstimated": 533,
+      "feePaise": 0,
+      "netAmountPaise": 53300,
+      "paymentMethod": "upi_qr",
+      "status": "approved",
+      "notes": "Payment proof verified & approved by Admin • ₹533.00 credited to wallet",
+      "createdAt": "2026-10-04T04:14:46.391Z",
+      "updatedAt": "2026-10-04T04:14:46.433Z",
+      "approvedAt": "2026-10-04T04:14:46.433Z"
+    },
+    {
+      "id": "TXN-RP-249327",
+      "userId": "usr_rush_demo_001",
+      "userName": "Aarav Sharma",
+      "userMobile": "9876543210",
+      "orderType": "buy",
+      "inrAmountPaise": 10000,
+      "rateInrPerUnit": 1,
+      "unitsEstimated": 106,
+      "feePaise": 0,
+      "netAmountPaise": 10600,
+      "paymentMethod": "upi_qr",
+      "status": "approved",
+      "utrNumber": "1234567897",
+      "paymentReference": "1234567897",
+      "notes": "Level 1 Claim Verified (UTR: 1234567897) • +₹6.00 Reward Credited",
+      "createdAt": "2026-09-28T17:13:51.520Z",
+      "updatedAt": "2026-09-28T17:13:51.520Z",
+      "approvedAt": "2026-09-28T17:13:51.520Z"
     }
   ],
   "withdrawals": [
@@ -695,13 +973,26 @@
         "upiId": "tester@okaxis",
         "accountHolderName": "Wd Tester"
       },
-      "status": "pending",
+      "status": "failed",
       "reservedPaise": 54725,
       "createdAt": "2026-10-27T02:41:31.625Z",
-      "updatedAt": "2026-10-27T02:41:31.625Z"
+      "updatedAt": "2026-11-18T05:23:47.088Z",
+      "adminReason": "Payout request failed after 7 minutes"
     }
   ],
   "ledger": [
+    {
+      "id": "led_wth_fail_refund_1794979427088_41a7",
+      "userId": "usr_5ffe308ec6ead450",
+      "relatedOrderId": "WTH-891624-2285",
+      "entryType": "SELL_REFUND",
+      "amountPaise": 54725,
+      "balanceBeforePaise": 56275,
+      "balanceAfterPaise": 111000,
+      "description": "Withdrawal WTH-891624-2285 failed after 7 minutes. Reserved funds restored.",
+      "referenceId": "WTH-891624-2285",
+      "createdAt": "2026-11-18T05:23:47.088Z"
+    },
     {
       "id": "led_rew_1794408434485",
       "userId": "usr_rush_demo_001",
@@ -796,6 +1087,58 @@
       "description": "Order ORD-873609-59B2 verified credit (987654321098)",
       "referenceId": "987654321098",
       "createdAt": "2026-10-27T02:41:13.614Z"
+    },
+    {
+      "id": "led_legacy_TXN-RP-292808",
+      "userId": "RP-11736",
+      "relatedOrderId": "TXN-RP-292808",
+      "entryType": "BUY_CREDIT",
+      "type": "deposit",
+      "amountPaise": 53300,
+      "balanceBeforePaise": 5000,
+      "balanceAfterPaise": 58300,
+      "description": "Payment proof verified & approved by Admin • ₹533.00 credited to wallet",
+      "referenceId": "TXN-RP-292808",
+      "createdAt": "2026-10-04T04:14:46.433Z"
+    },
+    {
+      "id": "led_legacy_TXN-ADJ-1791086277896-8250",
+      "userId": "RP-64811",
+      "relatedOrderId": "TXN-ADJ-1791086277896-8250",
+      "entryType": "ADMIN_ADJUSTMENT",
+      "type": "deposit",
+      "amountPaise": 20000,
+      "balanceBeforePaise": 5000,
+      "balanceAfterPaise": 25000,
+      "description": "Admin CREDIT: Test bonus",
+      "referenceId": "TXN-ADJ-1791086277896-8250",
+      "createdAt": "2026-10-04T03:57:57.896Z"
+    },
+    {
+      "id": "led_legacy_TXN-ADJ-1790938090997-6113",
+      "userId": "usr_rush_demo_001",
+      "relatedOrderId": "TXN-ADJ-1790938090997-6113",
+      "entryType": "ADMIN_ADJUSTMENT",
+      "type": "withdrawal",
+      "amountPaise": -10000,
+      "balanceBeforePaise": 80000,
+      "balanceAfterPaise": 70000,
+      "description": "Admin DEBIT: Testing overdraft protection",
+      "referenceId": "TXN-ADJ-1790938090997-6113",
+      "createdAt": "2026-10-02T10:48:10.997Z"
+    },
+    {
+      "id": "led_legacy_TXN-RP-249327",
+      "userId": "usr_rush_demo_001",
+      "relatedOrderId": "TXN-RP-249327",
+      "entryType": "BUY_CREDIT",
+      "type": "deposit",
+      "amountPaise": 10600,
+      "balanceBeforePaise": 59400,
+      "balanceAfterPaise": 70000,
+      "description": "Level 1 Claim Verified (UTR: 1234567897) • +₹6.00 Reward Credited",
+      "referenceId": "TXN-RP-249327",
+      "createdAt": "2026-09-28T17:13:51.520Z"
     }
   ],
   "rates": {
@@ -926,6 +1269,26 @@
     }
   ],
   "auditLogs": [
+    {
+      "id": "log_1794544981816_f7395786",
+      "timestamp": "2026-11-13T04:43:01.816Z",
+      "adminName": "SuperAdmin",
+      "action": "Approved Buy RP Order ORD-981797-CF41",
+      "category": "buy_rp",
+      "targetId": "ORD-981797-CF41",
+      "targetName": "User 0300",
+      "details": "Credited 108 RP (₹108.00, +₹8.00 commission) | UTR: UTR100000108"
+    },
+    {
+      "id": "log_1794544981806_99a02ce0",
+      "timestamp": "2026-11-13T04:43:01.806Z",
+      "adminName": "Customer Action",
+      "action": "Submitted UTR for Order ORD-981797-CF41",
+      "category": "buy_rp",
+      "targetId": "ORD-981797-CF41",
+      "targetName": "User 0300",
+      "details": "UTR: UTR100000108 | Amount: ₹100.00 | Sent for admin approval (funds will credit upon approval)"
+    },
     {
       "id": "log_1794408318843_e2e035cd",
       "timestamp": "2026-11-11T14:45:18.843Z",
@@ -1167,7 +1530,25 @@
       "userId": "usr_rush_demo_001",
       "createdAt": "2026-11-11T14:54:29.112Z",
       "expiresAt": "2026-11-18T14:54:29.112Z"
+    },
+    "rps_5f11edcad5b934110e564b1f1534a1e96aa043718df7997db0eeff5cc26684b2": {
+      "userId": "usr_rush_demo_001",
+      "createdAt": "2026-11-13T04:39:51.334Z",
+      "expiresAt": "2026-11-20T04:39:51.334Z"
+    },
+    "rps_f8c18217bb6dd205e49080af35397c1bc3c9bb23ce0220076464bb847318bcf1": {
+      "userId": "usr_rush_demo_001",
+      "createdAt": "2026-11-13T04:43:01.838Z",
+      "expiresAt": "2026-11-20T04:43:01.838Z"
+    },
+    "rps_1e634cee909baa962f34e292ad5ee861fa67afb0a008f18cf34a5aa766380a2f": {
+      "userId": "usr_3cb3b331440afa06",
+      "createdAt": "2026-11-18T05:23:46.722Z",
+      "expiresAt": "2026-11-25T05:23:46.722Z"
     }
   },
-  "otps": {}
+  "serverCodes": {},
+  "taskClaims": {},
+  "orderMilestoneClaims": {},
+  "dailyLoginClaims": {}
 }

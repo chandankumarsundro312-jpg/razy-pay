@@ -133,6 +133,67 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["userId", "mobile", "password"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "type": "object",
+      "description": "Admin notice or announcement record displayed on user Home Dashboard",
+      "properties": {
+        "id": { "type": "string" },
+        "targetType": { "type": "string", "enum": ["all", "user"] },
+        "targetUserId": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "type": { "type": "string", "enum": ["announcement", "transaction", "payment", "security"] },
+        "createdAt": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["id", "targetType", "title", "message", "createdAt"]
+    },
+    "TaskClaim": {
+      "title": "TaskClaim",
+      "type": "object",
+      "description": "User 7-day daily 10 orders task progress and ₹700 (₹100/day) reward claim record",
+      "properties": {
+        "taskId": { "type": "string" },
+        "userId": { "type": "string" },
+        "completedDays": { "type": "number" },
+        "isCompleted": { "type": "boolean" },
+        "isClaimed": { "type": "boolean" },
+        "rewardPaise": { "type": "number" },
+        "claimedAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["taskId", "userId", "completedDays", "isCompleted", "isClaimed"]
+    },
+    "OrderRewardClaim": {
+      "title": "OrderRewardClaim",
+      "type": "object",
+      "description": "User completed & verified order milestone reward progress and claims (10/20/30/40/50 orders -> ₹10/₹20/₹30/₹40/₹100)",
+      "properties": {
+        "userId": { "type": "string" },
+        "completedOrdersCount": { "type": "number" },
+        "totalClaimedInr": { "type": "number" },
+        "claimableCount": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId", "completedOrdersCount", "totalClaimedInr"]
+    },
+    "DailyLoginClaim": {
+      "title": "DailyLoginClaim",
+      "type": "object",
+      "description": "User monthly Daily Login calendar status and ₹10/day reward claims (requires >= 1 completed order per day)",
+      "properties": {
+        "userId": { "type": "string" },
+        "monthKey": { "type": "string" },
+        "monthLabel": { "type": "string" },
+        "claimedDaysThisMonth": { "type": "number" },
+        "totalEarnedThisMonthInr": { "type": "number" },
+        "todayDateKey": { "type": "string" },
+        "todayClaimed": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId", "monthKey", "claimedDaysThisMonth", "totalEarnedThisMonthInr"]
     }
   },
   "firestore": {
@@ -175,6 +236,22 @@
     "/settings/{settingId}": {
       "schema": "SystemSettings",
       "description": "Global system configuration document"
+    },
+    "/notifications/{notificationId}": {
+      "schema": "Notice",
+      "description": "Global and targeted admin notices and announcements"
+    },
+    "/users/{userId}/taskClaims/{claimId}": {
+      "schema": "TaskClaim",
+      "description": "User-specific 7-day daily 10 orders task progress and ₹700 (₹100/day) reward claims"
+    },
+    "/users/{userId}/orderRewardClaims/{claimId}": {
+      "schema": "OrderRewardClaim",
+      "description": "User-specific verified order completion milestone reward progress and claims"
+    },
+    "/users/{userId}/dailyLoginClaims/{claimId}": {
+      "schema": "DailyLoginClaim",
+      "description": "User-specific monthly Daily Login ₹10/day reward progress and claims"
     }
   }
 }

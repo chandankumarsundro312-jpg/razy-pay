@@ -15,12 +15,22 @@ import {
   AdminAccount,
   AdminDashboardOverviewData,
   AdminAuditLog,
-  TransactionChartPoint
+  TransactionChartPoint,
+  DailyTaskDayProgress,
+  TaskProgressStatus,
+  UnifiedOrderRecord,
+  OrderMilestoneItem,
+  OrderRewardsStatus,
+  DailyLoginDayItem,
+  DailyLoginStatus,
+  RegisteredSettlementWallet
 } from '../types/rushpay';
 
 const BASE_DATA_DIR = process.env.VERCEL ? path.join('/tmp', 'rushpay-data') : path.join(process.cwd(), 'data');
 const DATA_DIR = BASE_DATA_DIR;
 const DB_FILE = path.join(DATA_DIR, 'rushpay-financial-db.json');
+const DB_BACKUP_FILE = path.join(DATA_DIR, 'rushpay-financial-db.backup.json');
+const DB_TMP_FILE = path.join(DATA_DIR, 'rushpay-financial-db.json.tmp');
 
 try {
   if (!fs.existsSync(DATA_DIR)) {
@@ -36,6 +46,8 @@ export interface StoredUser {
   pinHash?: string;
   pinSalt?: string;
   salt: string;
+  syncSalt?: string;
+  syncVerifierHash?: string;
   wallet: WalletBalances;
 }
 
@@ -54,7 +66,46 @@ export interface RushPayDatabase {
   admins: AdminAccount[];
   auditLogs: AdminAuditLog[];
   sessions: Record<string, { userId: string; createdAt: string; expiresAt: string }>;
-  otps: Record<string, { codeHash: string; expiresAt: number; attempts: number }>;
+  otps?: Record<string, { codeHash: string; expiresAt: number; attempts: number }>;
+  serverCodes: Record<
+    string,
+    {
+      challengeId: string;
+      codeHash: string;
+      salt: string;
+      expiresAt: number;
+      attempts: number;
+      verified: boolean;
+      verificationTokenHash?: string;
+    }
+  >;
+  taskClaims?: Record<string, { taskId: string; userId: string; rewardPaise: number; claimedAt: string; streakDates: string[] }>;
+  orderMilestoneClaims?: Record<
+    string,
+    Record<
+      string,
+      {
+        milestoneId: string;
+        userId: string;
+        targetOrders: number;
+        rewardPaise: number;
+        claimedAt: string;
+      }
+    >
+  >;
+  dailyLoginClaims?: Record<
+    string,
+    Record<
+      string,
+      {
+        dateKey: string;
+        userId: string;
+        rewardPaise: number;
+        ordersCompletedOnDay: number;
+        claimedAt: string;
+      }
+    >
+  >;
 }
 
 const DEFAULT_CONFIG: RushPayPlatformConfig = {
@@ -100,39 +151,368 @@ function hashSecret(secret: string, salt: string): string {
   return crypto.pbkdf2Sync(secret, salt, 10000, 64, 'sha512').toString('hex');
 }
 
+function computeSyncVerifier(password: string, existingSalt?: string): { verifierSalt: string; verifierHash: string } {
+  const verifierSalt = existingSalt || crypto.randomBytes(16).toString('hex');
+  const verifierHash = crypto.pbkdf2Sync(password, verifierSalt, 10000, 32, 'sha512').toString('hex');
+  return { verifierSalt, verifierHash };
+}
+
+function verifySyncVerifier(password: string, verifierSalt: string, verifierHash: string): boolean {
+  if (!verifierSalt || !verifierHash) return false;
+  const candidate = crypto.pbkdf2Sync(password, verifierSalt, 10000, 32, 'sha512').toString('hex');
+  const a = Buffer.from(candidate, 'hex');
+  const b = Buffer.from(verifierHash, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function toIstDateKey(input: string | Date): string {
+  const d = typeof input === 'string' ? new Date(input) : input;
+  if (Number.isNaN(d.getTime())) {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+  }
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(d);
+}
+
+function addDaysToDateKey(dateKey: string, deltaDays: number): string {
+  const base = new Date(`${dateKey}T00:00:00.000Z`);
+  base.setUTCDate(base.getUTCDate() + deltaDays);
+  return base.toISOString().slice(0, 10);
+}
+
 export class FinancialStore {
   private db: RushPayDatabase;
 
   constructor() {
     this.db = this.load();
+    this.migrateLegacyRushPayDb();
     this.seedDefaults();
   }
 
-  private load(): RushPayDatabase {
+  private migrateLegacyRushPayDb(): void {
+    const candidates = [
+      path.join(process.cwd(), 'data', 'rushpay-db.json'),
+      path.join(DATA_DIR, 'rushpay-db.json')
+    ];
+    const legacyPath = candidates.find((p) => fs.existsSync(p));
+    if (!legacyPath) return;
+
     try {
-      if (fs.existsSync(DB_FILE)) {
-        const raw = fs.readFileSync(DB_FILE, 'utf-8');
-        const parsed = JSON.parse(raw);
-        return {
-          users: parsed.users || {},
-          mobileIndex: parsed.mobileIndex || {},
-          referralCodeIndex: parsed.referralCodeIndex || {},
-          orders: parsed.orders || [],
-          withdrawals: parsed.withdrawals || [],
-          ledger: parsed.ledger || [],
-          rates: parsed.rates || DEFAULT_RATES,
-          referrals: parsed.referrals || [],
-          tickets: parsed.tickets || [],
-          config: { ...DEFAULT_CONFIG, ...(parsed.config || {}) },
-          notifications: parsed.notifications || [],
-          admins: parsed.admins || [],
-          auditLogs: parsed.auditLogs || [],
-          sessions: parsed.sessions || {},
-          otps: parsed.otps || {}
+      const raw = fs.readFileSync(legacyPath, 'utf-8');
+      if (!raw || raw.trim().length < 2) return;
+      const legacy = JSON.parse(raw);
+
+      let changed = false;
+      const legacyUserIdMap: Record<string, string> = {};
+      const migratedUserIds = new Set<string>();
+
+      // 1. Migrate legacy users (without overwriting existing FinancialStore accounts)
+      for (const lu of Array.isArray(legacy.users) ? legacy.users : []) {
+        const cleanMobile = String(lu.mobile || '').trim().replace(/\D/g, '');
+        if (cleanMobile.length < 10) continue;
+
+        const existingId = this.db.mobileIndex[cleanMobile];
+        if (existingId && this.db.users[existingId]) {
+          legacyUserIdMap[String(lu.id)] = existingId;
+          continue;
+        }
+
+        const targetUserId =
+          lu.id && !this.db.users[String(lu.id)]
+            ? String(lu.id)
+            : `usr_leg_${crypto.randomBytes(6).toString('hex')}`;
+        legacyUserIdMap[String(lu.id)] = targetUserId;
+        migratedUserIds.add(targetUserId);
+
+        const salt = crypto.randomBytes(16).toString('hex');
+        const rawPwd =
+          typeof lu.passwordHash === 'string' && lu.passwordHash.trim().length > 0
+            ? lu.passwordHash
+            : crypto.randomBytes(12).toString('hex');
+        const passwordHash = hashSecret(rawPwd, salt);
+        const { verifierSalt: syncSalt, verifierHash: syncVerifierHash } = computeSyncVerifier(rawPwd);
+
+        let refCode = lu.referralCode ? String(lu.referralCode).trim().toUpperCase() : '';
+        if (!refCode || (this.db.referralCodeIndex[refCode] && this.db.referralCodeIndex[refCode] !== targetUserId)) {
+          const suffix = crypto.createHash('sha1').update(targetUserId).digest('hex').slice(0, 4).toUpperCase();
+          refCode = `RP-${cleanMobile.slice(-4)}${suffix}`;
+        }
+
+        const savedWallets: RegisteredSettlementWallet[] = [];
+        if (lu.upiId && String(lu.upiId).trim()) {
+          savedWallets.push({
+            id: `wallet_upi_${targetUserId}`,
+            type: 'upi',
+            title: 'Primary UPI Wallet',
+            accountIdentifier: String(lu.upiId).trim(),
+            holderName: String(lu.name || `User ${cleanMobile.slice(-4)}`).trim(),
+            isDefault: true,
+            createdAt: lu.createdAt || new Date().toISOString()
+          });
+        }
+        if (lu.bankAccount?.accountNumber) {
+          savedWallets.push({
+            id: `wallet_bank_${targetUserId}`,
+            type: 'bank',
+            title: lu.bankAccount.bankName || 'Primary Bank Account',
+            accountIdentifier: String(lu.bankAccount.accountNumber).trim(),
+            holderName: String(lu.bankAccount.holderName || lu.name || `User ${cleanMobile.slice(-4)}`).trim(),
+            bankName: lu.bankAccount.bankName,
+            ifsc: lu.bankAccount.ifsc || lu.bankAccount.ifscCode || '',
+            isDefault: savedWallets.length === 0,
+            createdAt: lu.createdAt || new Date().toISOString()
+          });
+        }
+
+        const profile: UserProfile = {
+          id: targetUserId,
+          mobile: cleanMobile,
+          email: `${cleanMobile}@user.razypay.network`,
+          fullName: String(lu.name || `User ${cleanMobile.slice(-4)}`).trim(),
+          role: lu.role === 'admin' ? 'admin' : 'user',
+          accountStatus: 'active',
+          kycStatus: 'verified',
+          referralCode: refCode,
+          referredBy: lu.referredBy ? String(lu.referredBy) : undefined,
+          upiId: lu.upiId ? String(lu.upiId).trim() : undefined,
+          upiHolderName: lu.upiId ? String(lu.name || `User ${cleanMobile.slice(-4)}`).trim() : undefined,
+          bankAccount: lu.bankAccount?.accountNumber
+            ? {
+                accountNumber: String(lu.bankAccount.accountNumber),
+                ifscCode: String(lu.bankAccount.ifsc || lu.bankAccount.ifscCode || ''),
+                bankName: lu.bankAccount.bankName,
+                holderName: lu.bankAccount.holderName
+              }
+            : undefined,
+          savedWallets: savedWallets.length > 0 ? savedWallets : undefined,
+          hasPin: false,
+          failedPinAttempts: 0,
+          createdAt: lu.createdAt || new Date().toISOString(),
+          twoFactorEnabled: false
         };
+
+        const wallet: WalletBalances = {
+          availablePaise: Math.max(0, Math.round((Number(lu.balance) || 0) * 100)),
+          inReviewPaise: 0,
+          escrowPaise: 0,
+          totalDepositedPaise: Math.max(0, Math.round((Number(lu.totalInvestment) || 0) * 100)),
+          totalWithdrawnPaise: Math.max(0, Math.round((Number(lu.totalWithdrawal) || 0) * 100)),
+          totalEarnedPaise: Math.max(0, Math.round((Number(lu.totalCommission) || 0) * 100)),
+          updatedAt: lu.createdAt || new Date().toISOString()
+        };
+
+        this.db.users[targetUserId] = {
+          profile,
+          passwordHash,
+          salt,
+          syncSalt,
+          syncVerifierHash,
+          wallet
+        };
+        this.db.mobileIndex[cleanMobile] = targetUserId;
+        this.db.referralCodeIndex[refCode] = targetUserId;
+        changed = true;
       }
-    } catch (e) {
-      console.error('Error loading rushpay db, initializing fresh:', e);
+
+      // Resolve any legacy referredBy IDs
+      for (const uid of migratedUserIds) {
+        const u = this.db.users[uid];
+        if (u?.profile.referredBy && legacyUserIdMap[u.profile.referredBy]) {
+          u.profile.referredBy = legacyUserIdMap[u.profile.referredBy];
+        }
+      }
+
+      // 2. Migrate legacy transactions idempotently
+      const existingOrderIds = new Set((this.db.orders || []).map((o) => o.id));
+      const existingWdIds = new Set((this.db.withdrawals || []).map((w) => w.id));
+      const existingLedgerIds = new Set((this.db.ledger || []).map((l) => l.id));
+      const existingLedgerRefs = new Set(
+        (this.db.ledger || []).map((l) => l.referenceId).filter(Boolean) as string[]
+      );
+
+      for (const tx of Array.isArray(legacy.transactions) ? legacy.transactions : []) {
+        const cleanMobile = String(tx.userMobile || '').trim().replace(/\D/g, '');
+        const targetUserId =
+          legacyUserIdMap[String(tx.userId)] ||
+          (cleanMobile.length >= 10 ? this.db.mobileIndex[cleanMobile] : undefined);
+        if (!targetUserId || !this.db.users[targetUserId]) continue;
+
+        const targetUser = this.db.users[targetUserId];
+        const amtPaise = Math.max(0, Math.round((Number(tx.amount) || 0) * 100));
+        const netPaise = Math.max(0, Math.round((Number(tx.netAmount ?? tx.amount) || 0) * 100));
+        const createdAt = tx.createdAt || new Date().toISOString();
+        const completedAt = tx.completedAt || createdAt;
+        const isAdminAdj =
+          tx.levelName === 'Admin Adjustment' ||
+          String(tx.notes || '').includes('Admin CREDIT') ||
+          String(tx.notes || '').includes('Admin DEBIT') ||
+          String(tx.recipient?.name || '').includes('Admin');
+
+        const txStatusLower = String(tx.status || '').toLowerCase();
+        const orderStatus: BuyOrder['status'] =
+          txStatusLower === 'successful' || txStatusLower === 'approved'
+            ? 'approved'
+            : txStatusLower === 'failed'
+            ? 'failed'
+            : txStatusLower === 'rejected'
+            ? 'rejected'
+            : 'under_review';
+
+        const extractedUtr =
+          (tx.recipient?.note && String(tx.recipient.note).replace(/^UTR:\s*/i, '').trim()) ||
+          tx.idempotencyKey ||
+          undefined;
+
+        if (tx.type === 'commission_payment' && tx.id && !existingOrderIds.has(String(tx.id))) {
+          this.db.orders.push({
+            id: String(tx.id),
+            userId: targetUserId,
+            userName: String(tx.userName || targetUser.profile.fullName),
+            userMobile: cleanMobile || targetUser.profile.mobile,
+            orderType: 'buy',
+            inrAmountPaise: amtPaise,
+            rateInrPerUnit: 1,
+            unitsEstimated: Number((netPaise / 100).toFixed(2)),
+            feePaise: 0,
+            netAmountPaise: netPaise,
+            paymentMethod: 'upi_qr',
+            status: orderStatus,
+            utrNumber: extractedUtr,
+            paymentReference: extractedUtr,
+            rejectedReason: tx.failureReason,
+            notes: tx.notes,
+            createdAt,
+            updatedAt: completedAt,
+            approvedAt: orderStatus === 'approved' ? completedAt : undefined
+          });
+          existingOrderIds.add(String(tx.id));
+          changed = true;
+
+          if (migratedUserIds.has(targetUserId) && orderStatus === 'approved' && targetUser.wallet.totalDepositedPaise === 0) {
+            targetUser.wallet.totalDepositedPaise += amtPaise;
+          }
+        } else if (tx.type === 'withdrawal' && !isAdminAdj && tx.id && !existingWdIds.has(String(tx.id))) {
+          const wdStatus: SellWithdrawRequest['status'] =
+            txStatusLower === 'successful' || txStatusLower === 'completed'
+              ? 'completed'
+              : txStatusLower === 'failed'
+              ? 'failed'
+              : txStatusLower === 'rejected'
+              ? 'rejected'
+              : 'pending';
+          this.db.withdrawals.push({
+            id: String(tx.id),
+            userId: targetUserId,
+            userName: String(tx.userName || targetUser.profile.fullName),
+            userMobile: cleanMobile || targetUser.profile.mobile,
+            unitsToSell: Number((amtPaise / 100).toFixed(2)),
+            rateInrPerUnit: 1,
+            grossAmountPaise: amtPaise,
+            feePaise: 0,
+            netAmountPaise: netPaise,
+            payoutMethod: 'upi',
+            destinationAccount: {
+              upiId: tx.recipient?.target || targetUser.profile.upiId,
+              accountHolderName: tx.recipient?.name || targetUser.profile.fullName
+            },
+            status: wdStatus,
+            reservedPaise: wdStatus === 'pending' ? amtPaise : 0,
+            adminReason: tx.failureReason || tx.notes,
+            createdAt,
+            updatedAt: completedAt
+          });
+          existingWdIds.add(String(tx.id));
+          changed = true;
+        }
+
+        // Add ledger record for successful transactions & admin adjustments
+        const shouldRecordLedger =
+          txStatusLower === 'successful' || txStatusLower === 'approved' || txStatusLower === 'completed' || isAdminAdj;
+        const ledId = `led_legacy_${tx.id}`;
+        if (shouldRecordLedger && tx.id && !existingLedgerIds.has(ledId) && !existingLedgerRefs.has(String(tx.id))) {
+          const isDebit = tx.type === 'withdrawal' || String(tx.recipient?.name || '').includes('DEBIT');
+          const signedPaise = isDebit ? -amtPaise : netPaise;
+          const entryType: LedgerEntry['entryType'] = isAdminAdj
+            ? 'ADMIN_ADJUSTMENT'
+            : tx.type === 'withdrawal'
+            ? 'SELL_COMPLETE'
+            : 'BUY_CREDIT';
+
+          this.db.ledger.push({
+            id: ledId,
+            userId: targetUserId,
+            relatedOrderId: String(tx.id),
+            entryType,
+            type: isDebit ? 'withdrawal' : 'deposit',
+            amountPaise: signedPaise,
+            balanceBeforePaise: Math.max(0, targetUser.wallet.availablePaise - signedPaise),
+            balanceAfterPaise: targetUser.wallet.availablePaise,
+            description: String(tx.notes || tx.levelName || `Transaction ${tx.id}`).trim(),
+            referenceId: String(tx.id),
+            createdAt: completedAt
+          });
+          existingLedgerIds.add(ledId);
+          existingLedgerRefs.add(String(tx.id));
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        this.db.orders.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        this.db.withdrawals.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        this.db.ledger.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        this.save();
+      }
+    } catch (err) {
+      console.warn('Legacy rushpay-db.json migration note:', err);
+    }
+  }
+
+  private parseDbRaw(raw: string): RushPayDatabase {
+    const parsed = JSON.parse(raw);
+    return {
+      users: parsed.users || {},
+      mobileIndex: parsed.mobileIndex || {},
+      referralCodeIndex: parsed.referralCodeIndex || {},
+      orders: parsed.orders || [],
+      withdrawals: parsed.withdrawals || [],
+      ledger: parsed.ledger || [],
+      rates: parsed.rates || DEFAULT_RATES,
+      referrals: parsed.referrals || [],
+      tickets: parsed.tickets || [],
+      config: { ...DEFAULT_CONFIG, ...(parsed.config || {}) },
+      notifications: parsed.notifications || [],
+      admins: parsed.admins || [],
+      auditLogs: parsed.auditLogs || [],
+      sessions: parsed.sessions || {},
+      serverCodes: parsed.serverCodes || {},
+      taskClaims: parsed.taskClaims || {},
+      orderMilestoneClaims: parsed.orderMilestoneClaims || {},
+      dailyLoginClaims: parsed.dailyLoginClaims || {}
+    };
+  }
+
+  private load(): RushPayDatabase {
+    for (const candidateFile of [DB_FILE, DB_BACKUP_FILE]) {
+      try {
+        if (fs.existsSync(candidateFile)) {
+          const raw = fs.readFileSync(candidateFile, 'utf-8');
+          if (raw && raw.trim().length > 2) {
+            return this.parseDbRaw(raw);
+          }
+        }
+      } catch (e) {
+        console.error(`Error loading rushpay db from ${candidateFile}:`, e);
+      }
     }
     return {
       users: {},
@@ -149,13 +529,24 @@ export class FinancialStore {
       admins: [],
       auditLogs: [],
       sessions: {},
-      otps: {}
+      serverCodes: {},
+      taskClaims: {},
+      orderMilestoneClaims: {},
+      dailyLoginClaims: {}
     };
   }
 
   private save(): void {
     try {
-      fs.writeFileSync(DB_FILE, JSON.stringify(this.db, null, 2), 'utf-8');
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      const serialized = JSON.stringify(this.db, null, 2);
+      // Atomic write via temporary file + rename so crashes never corrupt DB_FILE
+      fs.writeFileSync(DB_TMP_FILE, serialized, 'utf-8');
+      fs.renameSync(DB_TMP_FILE, DB_FILE);
+      // Maintain rolling backup copy
+      fs.writeFileSync(DB_BACKUP_FILE, serialized, 'utf-8');
     } catch (err) {
       console.error('Failed to save rushpay db:', err);
     }
@@ -168,6 +559,8 @@ export class FinancialStore {
     if (!this.db.notifications) this.db.notifications = [];
     if (!this.db.admins) this.db.admins = [];
     if (!this.db.auditLogs) this.db.auditLogs = [];
+    if (!this.db.orderMilestoneClaims) this.db.orderMilestoneClaims = {};
+    if (!this.db.dailyLoginClaims) this.db.dailyLoginClaims = {};
 
     // Seed default admin accounts if empty
     if (this.db.admins.length === 0) {
@@ -284,7 +677,7 @@ export class FinancialStore {
         pinSalt,
         salt,
         wallet: {
-          availablePaise: 5000, // ₹50.00 standard fixed starting balance
+          availablePaise: 10000, // ₹100.00 standard fixed starting balance
           inReviewPaise: 0,
           escrowPaise: 0,
           totalDepositedPaise: 0,
@@ -319,6 +712,22 @@ export class FinancialStore {
       if (!this.db.config.contactAddress) {
         this.db.config.contactAddress = 'Razy Pay Global Services, Financial District, Cyber Towers, Hyderabad 500081';
       }
+    }
+
+    // Ensure referral earnings and order commissions are reflected without zeroing out migrated historical commissions
+    if (this.db.users) {
+      Object.values(this.db.users).forEach((u) => {
+        if (u?.wallet) {
+          const referralEarned = (this.db.referrals || [])
+            .filter((r) => r.referrerUserId === u.profile.id)
+            .reduce((sum, r) => sum + (r.rewardPaise || 0), 0);
+          const orderCommissionEarned = (this.db.orders || [])
+            .filter((o) => o.userId === u.profile.id && o.status === 'approved')
+            .reduce((sum, o) => sum + Math.max(0, (o.netAmountPaise || o.inrAmountPaise) - o.inrAmountPaise), 0);
+          const computedEarned = referralEarned + orderCommissionEarned;
+          u.wallet.totalEarnedPaise = Math.max(u.wallet.totalEarnedPaise || 0, computedEarned);
+        }
+      });
     }
     this.save();
   }
@@ -367,19 +776,22 @@ export class FinancialStore {
     };
 
     const wallet: WalletBalances = {
-      availablePaise: 5000, // ₹50.00 standard fixed balance
+      availablePaise: 10000, // ₹100.00 new user welcome bonus
       inReviewPaise: 0,
       escrowPaise: 0,
       totalDepositedPaise: 0,
       totalWithdrawnPaise: 0,
-      totalEarnedPaise: 5000,
+      totalEarnedPaise: 0,
       updatedAt: new Date().toISOString()
     };
 
+    const { verifierSalt: syncSalt, verifierHash: syncVerifierHash } = computeSyncVerifier(params.password);
     this.db.users[userId] = {
       profile,
       passwordHash,
       salt,
+      syncSalt,
+      syncVerifierHash,
       wallet
     };
 
@@ -422,7 +834,14 @@ export class FinancialStore {
 
     const token = this.createSession(userId);
     this.save();
-    return { user: profile, token };
+    return { user: profile, token, syncVerifier: { verifierSalt: syncSalt, verifierHash: syncVerifierHash } } as any;
+  }
+
+  public hasMobile(mobile: string): boolean {
+    const cleanMobile = (mobile || '').trim().replace(/\D/g, '');
+    if (cleanMobile.length < 10) return false;
+    const uid = this.db.mobileIndex[cleanMobile];
+    return Boolean(uid && this.db.users[uid]);
   }
 
   public loginUser(mobile: string, password: string): { user: UserProfile; token: string } {
@@ -448,12 +867,217 @@ export class FinancialStore {
     return { user: stored.profile, token };
   }
 
+  public mergeFirestoreBackupForUser(userId: string, backup: any): { mergedCount: number; data: any } {
+    const stored = this.db.users[userId];
+    if (!stored || !backup) {
+      return { mergedCount: 0, data: this.getUserData(userId) };
+    }
+
+    let mergedCount = 0;
+
+    // 1. Merge savedWallets from Firestore profile if any are missing on server
+    const backupWallets: RegisteredSettlementWallet[] = Array.isArray(backup.user?.profile?.savedWallets)
+      ? backup.user.profile.savedWallets
+      : [];
+    if (backupWallets.length > 0) {
+      const currentWallets = Array.isArray(stored.profile.savedWallets) ? stored.profile.savedWallets : [];
+      const existingWalletIds = new Set(currentWallets.map((w) => w.id));
+      const existingIdentifiers = new Set(currentWallets.map((w) => `${w.type}:${w.accountIdentifier}`));
+      for (const bw of backupWallets) {
+        if (!bw?.id || existingWalletIds.has(bw.id) || existingIdentifiers.has(`${bw.type}:${bw.accountIdentifier}`)) continue;
+        currentWallets.push(bw);
+        existingWalletIds.add(bw.id);
+        mergedCount++;
+      }
+      if (currentWallets.length > 0) {
+        stored.profile.savedWallets = currentWallets;
+      }
+    }
+
+    if (backup.user?.profile?.referredBy && !stored.profile.referredBy) {
+      stored.profile.referredBy = backup.user.profile.referredBy;
+      mergedCount++;
+    }
+
+    // 2. Merge orders (from orders, deposits, or legacy transactions)
+    const existingOrderIds = new Set((this.db.orders || []).map((o) => o.id));
+    const incomingOrders: any[] = [
+      ...(Array.isArray(backup.orders) ? backup.orders : []),
+      ...(Array.isArray(backup.deposits) ? backup.deposits : [])
+    ];
+    for (const o of incomingOrders) {
+      if (!o?.id || existingOrderIds.has(o.id)) continue;
+      this.db.orders.push({
+        ...o,
+        userId
+      });
+      existingOrderIds.add(o.id);
+      mergedCount++;
+    }
+
+    // 3. Merge withdrawals
+    const existingWdIds = new Set((this.db.withdrawals || []).map((w) => w.id));
+    for (const w of Array.isArray(backup.withdrawals) ? backup.withdrawals : []) {
+      if (!w?.id || existingWdIds.has(w.id)) continue;
+      this.db.withdrawals.push({
+        ...w,
+        userId
+      });
+      existingWdIds.add(w.id);
+      mergedCount++;
+    }
+
+    // 4. Merge ledger entries
+    const existingLedgerIds = new Set((this.db.ledger || []).map((l) => l.id));
+    for (const l of Array.isArray(backup.ledger) ? backup.ledger : []) {
+      if (!l?.id || existingLedgerIds.has(l.id)) continue;
+      this.db.ledger.push({
+        ...l,
+        userId
+      });
+      existingLedgerIds.add(l.id);
+      mergedCount++;
+    }
+
+    // Legacy Firestore `transactions` collection mapping
+    for (const tx of Array.isArray(backup.transactions) ? backup.transactions : []) {
+      if (!tx?.id) continue;
+      const ledId = `led_fs_${tx.id}`;
+      if (!existingLedgerIds.has(ledId) && !existingLedgerIds.has(tx.id)) {
+        const amtPaise = Math.round((Number(tx.amountPaise ?? (tx.amount || 0) * 100)) || 0);
+        const isDebit = tx.type === 'withdrawal';
+        this.db.ledger.push({
+          id: ledId,
+          userId,
+          relatedOrderId: tx.id,
+          entryType: isDebit ? 'SELL_COMPLETE' : 'BUY_CREDIT',
+          type: isDebit ? 'withdrawal' : 'deposit',
+          amountPaise: isDebit ? -Math.abs(amtPaise) : amtPaise,
+          balanceBeforePaise: Math.max(0, stored.wallet.availablePaise - (isDebit ? -amtPaise : amtPaise)),
+          balanceAfterPaise: stored.wallet.availablePaise,
+          description: String(tx.description || tx.notes || `Transaction ${tx.id}`),
+          referenceId: String(tx.id),
+          createdAt: tx.createdAt || new Date().toISOString()
+        });
+        existingLedgerIds.add(ledId);
+        mergedCount++;
+      }
+    }
+
+    // 5. Merge referrals
+    const existingRefIds = new Set((this.db.referrals || []).map((r) => r.id));
+    for (const r of Array.isArray(backup.referrals) ? backup.referrals : []) {
+      if (!r?.id || existingRefIds.has(r.id)) continue;
+      this.db.referrals.push({
+        ...r,
+        referrerUserId: userId
+      });
+      existingRefIds.add(r.id);
+      mergedCount++;
+    }
+
+    // 6. Merge daily login, order milestones, and 7-day task claims
+    if (!this.db.dailyLoginClaims) this.db.dailyLoginClaims = {};
+    if (!this.db.dailyLoginClaims[userId]) this.db.dailyLoginClaims[userId] = {};
+    for (const dl of Array.isArray(backup.dailyLoginClaims) ? backup.dailyLoginClaims : []) {
+      const days = Array.isArray(dl?.days) ? dl.days : [];
+      for (const day of days) {
+        if (day?.claimed && day?.dateKey && !this.db.dailyLoginClaims[userId][day.dateKey]) {
+          this.db.dailyLoginClaims[userId][day.dateKey] = {
+            dateKey: day.dateKey,
+            userId,
+            rewardPaise: 1000,
+            ordersCompletedOnDay: day.ordersCompleted || 1,
+            claimedAt: dl.updatedAt || new Date().toISOString()
+          };
+          mergedCount++;
+        }
+      }
+    }
+
+    if (!this.db.orderMilestoneClaims) this.db.orderMilestoneClaims = {};
+    if (!this.db.orderMilestoneClaims[userId]) this.db.orderMilestoneClaims[userId] = {};
+    for (const oc of Array.isArray(backup.orderRewardClaims) ? backup.orderRewardClaims : []) {
+      for (const m of Array.isArray(oc?.milestones) ? oc.milestones : []) {
+        if (m?.isClaimed && m?.id && !this.db.orderMilestoneClaims[userId][m.id]) {
+          this.db.orderMilestoneClaims[userId][m.id] = {
+            milestoneId: m.id,
+            userId,
+            targetOrders: m.targetOrders || 10,
+            rewardPaise: (m.rewardInr || 10) * 100,
+            claimedAt: oc.updatedAt || new Date().toISOString()
+          };
+          mergedCount++;
+        }
+      }
+    }
+
+    if (!this.db.taskClaims) this.db.taskClaims = {};
+    for (const tc of Array.isArray(backup.taskClaims) ? backup.taskClaims : []) {
+      if (tc?.isClaimed && !this.db.taskClaims[userId]) {
+        this.db.taskClaims[userId] = {
+          taskId: tc.taskId || 'seven_day_10orders_streak',
+          userId,
+          rewardPaise: (tc.rewardInr || 700) * 100,
+          claimedAt: tc.claimedAt || tc.updatedAt || new Date().toISOString(),
+          streakDates: Array.isArray(tc.days) ? tc.days.map((d: any) => d.date).filter(Boolean) : []
+        };
+        mergedCount++;
+      }
+    }
+
+    // 7. Only restore wallet balances if server user had untouched initial state and backup has real historical balances
+    const backupWallet = backup.user?.wallet;
+    if (backupWallet) {
+      const serverOrdersCount = (this.db.orders || []).filter((o) => o.userId === userId).length;
+      const serverWdCount = (this.db.withdrawals || []).filter((w) => w.userId === userId).length;
+      const serverHasNoLocalActivity =
+        stored.wallet.totalDepositedPaise === 0 &&
+        stored.wallet.totalWithdrawnPaise === 0 &&
+        serverOrdersCount === 0 &&
+        serverWdCount === 0;
+      if (
+        serverHasNoLocalActivity &&
+        ((backupWallet.availablePaise || 0) !== 10000 ||
+          (backupWallet.totalDepositedPaise || 0) > 0 ||
+          (backupWallet.totalEarnedPaise || 0) > 0)
+      ) {
+        stored.wallet = {
+          ...stored.wallet,
+          availablePaise: Math.max(0, Number(backupWallet.availablePaise ?? stored.wallet.availablePaise)),
+          inReviewPaise: Math.max(0, Number(backupWallet.inReviewPaise ?? 0)),
+          escrowPaise: Math.max(0, Number(backupWallet.escrowPaise ?? 0)),
+          totalDepositedPaise: Math.max(0, Number(backupWallet.totalDepositedPaise ?? 0)),
+          totalWithdrawnPaise: Math.max(0, Number(backupWallet.totalWithdrawnPaise ?? 0)),
+          totalEarnedPaise: Math.max(0, Number(backupWallet.totalEarnedPaise ?? 0)),
+          updatedAt: new Date().toISOString()
+        };
+        mergedCount++;
+      }
+    }
+
+    if (mergedCount > 0) {
+      this.db.orders.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      this.db.withdrawals.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      this.db.ledger.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      this.save();
+    }
+
+    return { mergedCount, data: this.getUserData(userId) };
+  }
+
   public loginOrRegisterUser(params: {
     mobile: string;
     password: string;
     fullName?: string;
     referralCode?: string;
-  }): { user: UserProfile; token: string; isNewUser: boolean } {
+    firestoreBackup?: any;
+  }): {
+    user: UserProfile;
+    token: string;
+    isNewUser: boolean;
+    syncVerifier: { verifierSalt: string; verifierHash: string };
+  } {
     const cleanMobile = params.mobile.trim().replace(/\D/g, '');
     if (!cleanMobile || cleanMobile.length < 10) {
       throw new Error('Please enter a valid 10-digit mobile number');
@@ -476,16 +1100,88 @@ export class FinancialStore {
         throw new Error('Incorrect password for this registered mobile number');
       }
 
+      const verifier = computeSyncVerifier(params.password, stored.syncSalt);
+      stored.syncSalt = verifier.verifierSalt;
+      stored.syncVerifierHash = verifier.verifierHash;
       stored.profile.lastLoginAt = new Date().toISOString();
       const token = this.createSession(userId);
       this.save();
-      return { user: stored.profile, token, isNewUser: false };
+      return { user: stored.profile, token, isNewUser: false, syncVerifier: verifier };
+    }
+
+    // Case 1.5: Restore existing user from Cloud Firestore backup if server disk didn't have them yet
+    const backupUser = params.firestoreBackup?.user;
+    if (backupUser && (backupUser.id || backupUser.profile?.id)) {
+      const fsSalt = backupUser.verifierSalt || params.firestoreBackup?.credential?.verifierSalt;
+      const fsHash = backupUser.verifierHash || params.firestoreBackup?.credential?.verifierHash;
+      if (fsSalt && fsHash) {
+        if (!verifySyncVerifier(params.password, fsSalt, fsHash)) {
+          throw new Error('Incorrect password for this registered mobile number');
+        }
+      } else if (backupUser.passwordHash && typeof backupUser.passwordHash === 'string') {
+        if (backupUser.passwordHash !== params.password) {
+          throw new Error('Incorrect password for this registered mobile number');
+        }
+      }
+
+      const restoredId = String(backupUser.profile?.id || backupUser.id);
+      const salt = crypto.randomBytes(16).toString('hex');
+      const passwordHash = hashSecret(params.password, salt);
+      const verifier = computeSyncVerifier(params.password, fsSalt);
+      const restoredRefCode =
+        backupUser.profile?.referralCode ||
+        backupUser.referralCode ||
+        `RP-${cleanMobile.slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+      const profile: UserProfile = {
+        ...(backupUser.profile || {}),
+        id: restoredId,
+        mobile: cleanMobile,
+        email: backupUser.profile?.email || `${cleanMobile}@user.razypay.network`,
+        fullName: backupUser.profile?.fullName || backupUser.name || `User ${cleanMobile.slice(-4)}`,
+        role: backupUser.profile?.role === 'admin' ? 'admin' : 'user',
+        accountStatus: backupUser.profile?.accountStatus || 'active',
+        kycStatus: backupUser.profile?.kycStatus || 'pending',
+        referralCode: restoredRefCode,
+        hasPin: Boolean(backupUser.profile?.hasPin),
+        failedPinAttempts: 0,
+        createdAt: backupUser.profile?.createdAt || new Date().toISOString(),
+        lastLoginAt: new Date().toISOString(),
+        twoFactorEnabled: Boolean(backupUser.profile?.twoFactorEnabled)
+      };
+
+      const wallet: WalletBalances = {
+        availablePaise: Math.max(0, Number(backupUser.wallet?.availablePaise ?? 10000)),
+        inReviewPaise: Math.max(0, Number(backupUser.wallet?.inReviewPaise ?? 0)),
+        escrowPaise: Math.max(0, Number(backupUser.wallet?.escrowPaise ?? 0)),
+        totalDepositedPaise: Math.max(0, Number(backupUser.wallet?.totalDepositedPaise ?? 0)),
+        totalWithdrawnPaise: Math.max(0, Number(backupUser.wallet?.totalWithdrawnPaise ?? 0)),
+        totalEarnedPaise: Math.max(0, Number(backupUser.wallet?.totalEarnedPaise ?? 0)),
+        updatedAt: new Date().toISOString()
+      };
+
+      this.db.users[restoredId] = {
+        profile,
+        passwordHash,
+        salt,
+        syncSalt: verifier.verifierSalt,
+        syncVerifierHash: verifier.verifierHash,
+        wallet
+      };
+      this.db.mobileIndex[cleanMobile] = restoredId;
+      this.db.referralCodeIndex[restoredRefCode] = restoredId;
+
+      this.mergeFirestoreBackupForUser(restoredId, params.firestoreBackup);
+      const token = this.createSession(restoredId);
+      this.save();
+      return { user: this.db.users[restoredId].profile, token, isNewUser: false, syncVerifier: verifier };
     }
 
     // Case 2: Phone number is new -> automatically create account and securely hash password
     const newUserId = `usr_${crypto.randomBytes(8).toString('hex')}`;
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashSecret(params.password, salt);
+    const verifier = computeSyncVerifier(params.password);
     const userReferralCode = `RP-${cleanMobile.slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
     // Validate referral code if provided
@@ -516,12 +1212,12 @@ export class FinancialStore {
     };
 
     const wallet: WalletBalances = {
-      availablePaise: 5000, // ₹50.00 standard fixed balance
+      availablePaise: 10000, // ₹100.00 new user welcome bonus
       inReviewPaise: 0,
       escrowPaise: 0,
       totalDepositedPaise: 0,
       totalWithdrawnPaise: 0,
-      totalEarnedPaise: 5000,
+      totalEarnedPaise: 0,
       updatedAt: new Date().toISOString()
     };
 
@@ -529,6 +1225,8 @@ export class FinancialStore {
       profile,
       passwordHash,
       salt,
+      syncSalt: verifier.verifierSalt,
+      syncVerifierHash: verifier.verifierHash,
       wallet
     };
 
@@ -569,7 +1267,126 @@ export class FinancialStore {
 
     const token = this.createSession(newUserId);
     this.save();
-    return { user: profile, token, isNewUser: true };
+    return { user: profile, token, isNewUser: true, syncVerifier: verifier };
+  }
+
+  // --- SECURE SERVER CODE CHALLENGE & VERIFICATION ---
+  public issueSecureServerCode(mobile: string): {
+    challengeId: string;
+    serverCode: string;
+    expiresInSeconds: number;
+  } {
+    const cleanMobile = mobile.trim().replace(/\D/g, '');
+    if (!cleanMobile || cleanMobile.length < 10) {
+      throw new Error('Please enter a valid 10-digit mobile number');
+    }
+
+    if (!this.db.serverCodes) this.db.serverCodes = {};
+
+    const serverCode = crypto.randomInt(100000, 999999).toString();
+    const challengeId = `srv_${crypto.randomBytes(8).toString('hex')}`;
+    const salt = crypto.randomBytes(16).toString('hex');
+    const codeHash = hashSecret(serverCode, salt);
+    const expiresInSeconds = 120;
+
+    this.db.serverCodes[cleanMobile] = {
+      challengeId,
+      codeHash,
+      salt,
+      expiresAt: Date.now() + expiresInSeconds * 1000,
+      attempts: 0,
+      verified: false
+    };
+
+    this.save();
+    return {
+      challengeId,
+      serverCode,
+      expiresInSeconds
+    };
+  }
+
+  public verifySecureServerCode(
+    mobile: string,
+    challengeId: string,
+    code: string
+  ): { verificationToken: string; expiresAt: number } {
+    const cleanMobile = mobile.trim().replace(/\D/g, '');
+    if (!cleanMobile || cleanMobile.length < 10) {
+      throw new Error('Please enter a valid 10-digit mobile number');
+    }
+
+    if (!this.db.serverCodes) this.db.serverCodes = {};
+    const record = this.db.serverCodes[cleanMobile];
+    if (!record || record.challengeId !== challengeId) {
+      throw new Error('Secure Server Code session not found. Please request a new Server Code.');
+    }
+
+    if (Date.now() > record.expiresAt) {
+      delete this.db.serverCodes[cleanMobile];
+      this.save();
+      throw new Error('Secure Server Code expired. Please request a new Server Code.');
+    }
+
+    if (record.attempts >= 5) {
+      delete this.db.serverCodes[cleanMobile];
+      this.save();
+      throw new Error('Too many invalid Secure Server Code attempts. Please request a new code.');
+    }
+
+    const candidateHash = hashSecret((code || '').trim(), record.salt);
+    const a = Buffer.from(candidateHash, 'hex');
+    const b = Buffer.from(record.codeHash, 'hex');
+    const isMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+    if (!isMatch) {
+      record.attempts += 1;
+      this.save();
+      throw new Error('Invalid Secure Server Code. Please check and try again.');
+    }
+
+    const verificationToken = `svt_${crypto.randomBytes(24).toString('hex')}`;
+    record.verified = true;
+    record.verificationTokenHash = crypto
+      .createHash('sha256')
+      .update(verificationToken)
+      .digest('hex');
+    this.save();
+
+    return {
+      verificationToken,
+      expiresAt: record.expiresAt
+    };
+  }
+
+  public consumeServerVerificationToken(mobile: string, verificationToken: string): void {
+    const cleanMobile = mobile.trim().replace(/\D/g, '');
+    if (!this.db.serverCodes) this.db.serverCodes = {};
+    const record = this.db.serverCodes[cleanMobile];
+    if (!record || !record.verified || !record.verificationTokenHash) {
+      throw new Error('Secure Server Code verification required. Please verify your Server Code.');
+    }
+    if (Date.now() > record.expiresAt) {
+      delete this.db.serverCodes[cleanMobile];
+      this.save();
+      throw new Error('Secure Server Code verification expired. Please request a new Server Code.');
+    }
+
+    const incomingHash = crypto
+      .createHash('sha256')
+      .update((verificationToken || '').trim())
+      .digest('hex');
+    const a = Buffer.from(incomingHash, 'hex');
+    const b = Buffer.from(record.verificationTokenHash, 'hex');
+    const isMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+    if (!isMatch) {
+      throw new Error('Invalid Secure Server Code verification token.');
+    }
+
+    // One-time consumption
+    delete this.db.serverCodes[cleanMobile];
+    this.save();
   }
 
   public createSession(userId: string): string {
@@ -641,7 +1458,7 @@ export class FinancialStore {
     return true;
   }
 
-  // --- SETTLEMENT WALLET / UPI ID PERMANENT PERSISTENCE ---
+  // --- SETTLEMENT WALLET / UPI ID / MULTI-WALLET PERMANENT PERSISTENCE ---
   public updateUserSettlementWallet(
     userId: string,
     params: {
@@ -653,6 +1470,8 @@ export class FinancialStore {
         bankName?: string;
         holderName?: string;
       };
+      savedWallets?: RegisteredSettlementWallet[];
+      deleteWalletId?: string;
     }
   ): UserProfile {
     const user = this.db.users[userId];
@@ -665,6 +1484,52 @@ export class FinancialStore {
     if (params.bankAccount) {
       user.profile.bankAccount = params.bankAccount;
     }
+    if (Array.isArray(params.savedWallets)) {
+      user.profile.savedWallets = params.savedWallets.map((w) => ({
+        id: String(w.id),
+        type: w.type === 'bank' ? 'bank' : 'upi',
+        title: String(w.title || (w.type === 'bank' ? 'Bank Account' : 'UPI Wallet')),
+        accountIdentifier: String(w.accountIdentifier || '').trim(),
+        holderName: String(w.holderName || user.profile.fullName).trim(),
+        provider: w.provider,
+        bankName: w.bankName,
+        ifsc: w.ifsc,
+        isDefault: Boolean(w.isDefault),
+        createdAt: w.createdAt || new Date().toISOString()
+      }));
+      const firstUpi = user.profile.savedWallets.find((w) => w.type === 'upi');
+      const firstBank = user.profile.savedWallets.find((w) => w.type === 'bank');
+      user.profile.upiId = firstUpi ? firstUpi.accountIdentifier : undefined;
+      user.profile.upiHolderName = firstUpi ? firstUpi.holderName : undefined;
+      if (firstBank) {
+        user.profile.bankAccount = {
+          accountNumber: firstBank.accountIdentifier,
+          ifscCode: firstBank.ifsc || '',
+          bankName: firstBank.bankName,
+          holderName: firstBank.holderName
+        };
+      } else if (user.profile.savedWallets.length === 0 || !firstBank) {
+        if (params.savedWallets && !params.bankAccount) {
+          user.profile.bankAccount = undefined;
+        }
+      }
+    } else if (params.deleteWalletId) {
+      const existing = Array.isArray(user.profile.savedWallets) ? user.profile.savedWallets : [];
+      const filtered = existing.filter((w) => w.id !== params.deleteWalletId);
+      user.profile.savedWallets = filtered;
+      const firstUpi = filtered.find((w) => w.type === 'upi');
+      const firstBank = filtered.find((w) => w.type === 'bank');
+      user.profile.upiId = firstUpi ? firstUpi.accountIdentifier : undefined;
+      user.profile.upiHolderName = firstUpi ? firstUpi.holderName : undefined;
+      user.profile.bankAccount = firstBank
+        ? {
+            accountNumber: firstBank.accountIdentifier,
+            ifscCode: firstBank.ifsc || '',
+            bankName: firstBank.bankName,
+            holderName: firstBank.holderName
+          }
+        : undefined;
+    }
 
     this.save();
     return user.profile;
@@ -676,6 +1541,7 @@ export class FinancialStore {
     inrAmountPaise: number;
     paymentMethod: 'razorpay' | 'upi_qr' | 'bank_transfer' | 'manual_review';
     notes?: string;
+    planLevel?: string;
   }): BuyOrder {
     const user = this.db.users[params.userId];
     if (!user) throw new Error('User not found');
@@ -687,12 +1553,18 @@ export class FinancialStore {
       throw new Error(`Order amount must be between ₹${rates.minBuyInr.toLocaleString('en-IN')} and ₹${rates.maxBuyInr.toLocaleString('en-IN')}`);
     }
 
-    // Full credited balance with 6% commission bonus added directly to wallet
+    // Full credited balance with 6% commission + ₹2 additional commission for L1-L3
     const feePaise = 0; // Zero deduction for users
-    const netAmountPaise = Math.round(params.inrAmountPaise * 1.06);
+    const baseCommissionPaise = Math.round(params.inrAmountPaise * 0.06);
+    const isAdditionalEligible = params.planLevel && ['L1', 'L2', 'L3'].includes(params.planLevel.toUpperCase());
+    const additionalCommissionPaise = isAdditionalEligible ? 200 : 0;
+    const netAmountPaise = params.inrAmountPaise + baseCommissionPaise + additionalCommissionPaise;
     const unitsEstimated = Number((netAmountPaise / 100).toFixed(2));
 
-    const orderId = `ORD-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + 5 * 60 * 1000).toISOString();
+    const orderId = `ORD-${nowMs.toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
     const order: BuyOrder = {
       id: orderId,
@@ -708,8 +1580,9 @@ export class FinancialStore {
       paymentMethod: params.paymentMethod,
       status: 'pending',
       notes: params.notes,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt: expiresIso
     };
 
     this.db.orders.unshift(order);
@@ -717,18 +1590,60 @@ export class FinancialStore {
     return order;
   }
 
+  public expireTimedOutBuyOrders(nowMs: number = Date.now()): BuyOrder[] {
+    const expiredOrders: BuyOrder[] = [];
+    const windowMs = 5 * 60 * 1000;
+    let changed = false;
+
+    for (const o of this.db.orders || []) {
+      if (o.status === 'pending' && !o.utrNumber && !o.paymentReference) {
+        const expiresAtMs = o.expiresAt
+          ? new Date(o.expiresAt).getTime()
+          : new Date(o.createdAt).getTime() + windowMs;
+        if (Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs) {
+          o.status = 'failed';
+          o.rejectedReason = 'UTR not submitted within 5 minutes';
+          o.adminReason = o.rejectedReason;
+          o.updatedAt = new Date().toISOString();
+          changed = true;
+          expiredOrders.push(o);
+        }
+      }
+    }
+
+    if (changed) {
+      this.save();
+    }
+    return expiredOrders;
+  }
+
+  public expireBuyOrderIfTimedOut(orderId: string, userId?: string): BuyOrder {
+    // Allow 3s tolerance for client timer tick vs server wall clock when hitting 00:00
+    this.expireTimedOutBuyOrders(Date.now() + 3000);
+    const order = (this.db.orders || []).find((o) => o.id === orderId);
+    if (!order) throw new Error('Order not found');
+    if (userId && order.userId !== userId) throw new Error('Unauthorized order access');
+    return order;
+  }
+
   public getOrderById(orderId: string): BuyOrder | undefined {
+    this.expireTimedOutBuyOrders();
     return this.db.orders.find((o) => o.id === orderId);
   }
 
   public getAllOrders(): BuyOrder[] {
+    this.expireTimedOutBuyOrders();
     return this.db.orders;
   }
 
   public submitOrderUtr(orderId: string, utr: string, paymentProofUrl?: string): BuyOrder {
+    this.expireTimedOutBuyOrders();
     const order = this.db.orders.find((o) => o.id === orderId);
     if (!order) throw new Error('Order not found');
     if (order.status === 'approved') return order; // already approved
+    if (order.status === 'failed' || order.status === 'rejected' || order.status === 'cancelled') {
+      throw new Error(order.rejectedReason || 'Order failed: 5-minute UTR window expired. Please create a new Receive order.');
+    }
 
     order.status = 'under_review';
     order.utrNumber = utr;
@@ -765,10 +1680,13 @@ export class FinancialStore {
     order.gatewayPaymentId = gatewayPaymentId;
     order.updatedAt = new Date().toISOString();
 
-    // Atomic Balance Credit
+    // Atomic Balance Credit & Order Commission Earnings
     const balBefore = user.wallet.availablePaise;
-    user.wallet.availablePaise += order.netAmountPaise;
+    const creditPaise = order.netAmountPaise || order.inrAmountPaise;
+    const commissionPaise = Math.max(0, creditPaise - order.inrAmountPaise);
+    user.wallet.availablePaise += creditPaise;
     user.wallet.totalDepositedPaise += order.inrAmountPaise;
+    user.wallet.totalEarnedPaise += commissionPaise;
     user.wallet.updatedAt = new Date().toISOString();
 
     this.db.ledger.unshift({
@@ -812,7 +1730,6 @@ export class FinancialStore {
     const rewardPaise = 15000; // ₹150.00
     const balBefore = user.wallet.availablePaise;
     user.wallet.availablePaise += rewardPaise;
-    user.wallet.totalEarnedPaise += rewardPaise;
     user.wallet.updatedAt = new Date().toISOString();
 
     this.db.ledger.unshift({
@@ -896,7 +1813,8 @@ export class FinancialStore {
       status: 'pending',
       reservedPaise: grossAmountPaise,
       createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      updatedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 7 * 60 * 1000).toISOString()
     };
 
     this.db.withdrawals.unshift(request);
@@ -919,13 +1837,154 @@ export class FinancialStore {
     return request;
   }
 
+  public createQuickRequestWithdrawal(params: {
+    userId: string;
+    amountInr: number;
+    payoutMethod: 'upi' | 'bank_neft' | 'imps';
+    destinationAccount: {
+      upiId?: string;
+      accountHolderName: string;
+      accountNumber?: string;
+      ifscCode?: string;
+      bankName?: string;
+    };
+  }): SellWithdrawRequest {
+    this.expireTimedOutWithdrawals();
+    const user = this.db.users[params.userId];
+    if (!user) throw new Error('User not found');
+    if (user.profile.accountStatus === 'suspended' || user.profile.accountStatus === 'blocked') {
+      throw new Error('Your account/wallet is currently restricted. Contact support.');
+    }
+
+    if (user.wallet.availablePaise <= 10000) {
+      throw new Error('Insufficient balance! Available balance must be above ₹100 to submit a withdrawal request.');
+    }
+
+    const grossAmountPaise = Math.round(Number(params.amountInr) * 100);
+    if (!Number.isFinite(grossAmountPaise) || grossAmountPaise <= 10000) {
+      throw new Error('Withdrawal request amount must be above ₹100.');
+    }
+    if (grossAmountPaise >= user.wallet.availablePaise) {
+      throw new Error(
+        `Withdrawal amount must be less than your available balance (₹${(user.wallet.availablePaise / 100).toFixed(2)}).`
+      );
+    }
+
+    const reqId = `WTH-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const nowMs = Date.now();
+    const createdAtIso = new Date(nowMs).toISOString();
+    const expiresAtIso = new Date(nowMs + 7 * 60 * 1000).toISOString();
+
+    const balBefore = user.wallet.availablePaise;
+    user.wallet.availablePaise -= grossAmountPaise;
+    user.wallet.inReviewPaise += grossAmountPaise;
+    user.wallet.updatedAt = createdAtIso;
+
+    const request: SellWithdrawRequest = {
+      id: reqId,
+      userId: user.profile.id,
+      userName: user.profile.fullName,
+      userMobile: user.profile.mobile,
+      unitsToSell: Number((grossAmountPaise / 100).toFixed(2)),
+      rateInrPerUnit: 1,
+      grossAmountPaise,
+      feePaise: 0,
+      netAmountPaise: grossAmountPaise,
+      payoutMethod: params.payoutMethod,
+      destinationAccount: params.destinationAccount,
+      status: 'pending',
+      reservedPaise: grossAmountPaise,
+      createdAt: createdAtIso,
+      updatedAt: createdAtIso,
+      expiresAt: expiresAtIso,
+      isQuickRequest: true
+    };
+
+    this.db.withdrawals.unshift(request);
+
+    this.db.ledger.unshift({
+      id: `led_hold_${nowMs}_${crypto.randomBytes(2).toString('hex')}`,
+      userId: user.profile.id,
+      relatedOrderId: reqId,
+      entryType: 'SELL_HOLD',
+      amountPaise: -grossAmountPaise,
+      balanceBeforePaise: balBefore,
+      balanceAfterPaise: user.wallet.availablePaise,
+      description: `Funds reserved for withdrawal request ${reqId} (7-min window)`,
+      referenceId: reqId,
+      createdAt: createdAtIso
+    });
+
+    this.save();
+    return request;
+  }
+
+  public expireTimedOutWithdrawals(nowMs: number = Date.now()): SellWithdrawRequest[] {
+    const expired: SellWithdrawRequest[] = [];
+    let changed = false;
+
+    for (const w of this.db.withdrawals || []) {
+      if (w.status === 'pending' || w.status === 'under_review' || w.status === 'processing') {
+        const expiresAtMs = w.expiresAt
+          ? new Date(w.expiresAt).getTime()
+          : w.createdAt
+          ? new Date(w.createdAt).getTime() + 7 * 60 * 1000
+          : NaN;
+        if (Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs) {
+          w.status = 'failed';
+          w.adminReason = 'Payout request failed after 7 minutes';
+          w.updatedAt = new Date().toISOString();
+
+          const user = this.db.users[w.userId];
+          if (user && w.reservedPaise > 0) {
+            const balBefore = user.wallet.availablePaise;
+            user.wallet.inReviewPaise = Math.max(0, user.wallet.inReviewPaise - w.reservedPaise);
+            user.wallet.availablePaise += w.reservedPaise;
+            user.wallet.updatedAt = w.updatedAt;
+
+            this.db.ledger.unshift({
+              id: `led_wth_fail_refund_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              userId: user.profile.id,
+              relatedOrderId: w.id,
+              entryType: 'SELL_REFUND',
+              amountPaise: w.reservedPaise,
+              balanceBeforePaise: balBefore,
+              balanceAfterPaise: user.wallet.availablePaise,
+              description: `Withdrawal ${w.id} failed after 7 minutes. Reserved funds restored.`,
+              referenceId: w.id,
+              createdAt: w.updatedAt
+            });
+          }
+
+          changed = true;
+          expired.push(w);
+        }
+      }
+    }
+
+    if (changed) {
+      this.save();
+    }
+    return expired;
+  }
+
+  public expireWithdrawalIfTimedOut(reqId: string, userId?: string): SellWithdrawRequest {
+    // Allow 3s tolerance for client timer tick vs server wall clock
+    this.expireTimedOutWithdrawals(Date.now() + 3000);
+    const req = (this.db.withdrawals || []).find((w) => w.id === reqId);
+    if (!req) throw new Error('Withdrawal request not found');
+    if (userId && req.userId !== userId) throw new Error('Unauthorized withdrawal access');
+    return req;
+  }
+
   public processWithdrawal(
     reqId: string,
-    action: 'approve' | 'reject' | 'rejected' | 'processing' | 'completed',
+    action: 'approve' | 'reject' | 'rejected' | 'fail' | 'failed' | 'processing' | 'completed',
     reason?: string,
     providerRef?: string,
     adminName: string = 'SuperAdmin'
   ): SellWithdrawRequest {
+    this.expireTimedOutWithdrawals();
     const req = this.db.withdrawals.find((w) => w.id === reqId);
     if (!req) throw new Error('Withdrawal request not found');
 
@@ -977,16 +2036,18 @@ export class FinancialStore {
 
       this.addAuditLog({
         adminName,
-        action: `Disbursed Sell RP Payout ${req.id}`,
+        action: `Approved Sell RP Payout ${req.id}`,
         category: 'sell_rp',
         targetId: req.id,
         targetName: req.userName,
-        details: `Payout of ₹${(req.netAmountPaise / 100).toFixed(2)} completed (${req.payoutProviderRef})`
+        details: `Payout of ₹${(req.netAmountPaise / 100).toFixed(2)} approved & completed (${req.payoutProviderRef})`
       });
     } else {
-      // Rejection: Atomically refund reserved balance back to available
-      req.status = 'rejected';
-      req.adminReason = reason || 'Declined during compliance check';
+      const isFailAction = action === 'fail' || action === 'failed';
+      // Fail / Rejection: Atomically refund reserved balance back to available
+      req.status = isFailAction ? 'failed' : 'rejected';
+      req.adminReason =
+        reason || (isFailAction ? 'Marked failed by Admin' : 'Declined during compliance check');
       req.updatedAt = new Date().toISOString();
 
       const balBefore = user.wallet.availablePaise;
@@ -1002,14 +2063,14 @@ export class FinancialStore {
         amountPaise: req.reservedPaise,
         balanceBeforePaise: balBefore,
         balanceAfterPaise: user.wallet.availablePaise,
-        description: `Withdrawal ${req.id} rejected: ${req.adminReason}. Funds restored.`,
+        description: `Withdrawal ${req.id} ${isFailAction ? 'failed' : 'rejected'}: ${req.adminReason}. Funds restored.`,
         referenceId: req.id,
         createdAt: new Date().toISOString()
       });
 
       this.addAuditLog({
         adminName,
-        action: `Rejected Sell RP Request ${req.id}`,
+        action: `${isFailAction ? 'Failed' : 'Rejected'} Sell RP Request ${req.id}`,
         category: 'sell_rp',
         targetId: req.id,
         targetName: req.userName,
@@ -1021,21 +2082,744 @@ export class FinancialStore {
     return req;
   }
 
+  // --- 7-DAY CONSECUTIVE 10 ORDERS/DAY TASK REWARD SYSTEM (₹100/DAY = ₹700 TOTAL) ---
+  public getUserTaskProgress(userId: string): TaskProgressStatus {
+    const REQUIRED_ORDERS_PER_DAY = 10;
+    const REQUIRED_DAYS = 7;
+    const DAILY_REWARD_INR = 100;
+    const REWARD_INR = 700;
+    const REWARD_PAISE = 70000;
+    const TASK_ID = 'seven_day_10orders_streak';
+
+    const dailyOrdersMap = new Map<string, number>();
+    const dailyRpMap = new Map<string, number>();
+
+    // Count only approved Buy RP orders for the 7-Day Task
+    (this.db.orders || [])
+      .filter((o) => o.userId === userId && o.status === 'approved')
+      .forEach((o) => {
+        const dateKey = toIstDateKey(o.approvedAt || o.updatedAt || o.createdAt);
+        const rp = Number(o.unitsEstimated || o.payUnits || ((o.netAmountPaise || o.inrAmountPaise || 0) / 100)) || 0;
+        dailyOrdersMap.set(dateKey, (dailyOrdersMap.get(dateKey) || 0) + 1);
+        dailyRpMap.set(dateKey, Number(((dailyRpMap.get(dateKey) || 0) + rp).toFixed(2)));
+      });
+
+    const qualifiedDates = Array.from(dailyOrdersMap.entries())
+      .filter(([, count]) => count >= REQUIRED_ORDERS_PER_DAY)
+      .map(([dateKey]) => dateKey)
+      .sort();
+
+    const qualifiedSet = new Set(qualifiedDates);
+    const claimRecord = this.db.taskClaims?.[userId];
+    const ledgerClaim = (this.db.ledger || []).find(
+      (l) => l.userId === userId && l.entryType === 'TASK_REWARD'
+    );
+    const isClaimed = Boolean(claimRecord || ledgerClaim);
+    const claimedAt = claimRecord?.claimedAt || ledgerClaim?.createdAt;
+
+    // Detect if user achieved any 7 consecutive days in history
+    let completed7Dates: string[] = [];
+    if (qualifiedDates.length >= REQUIRED_DAYS) {
+      let run: string[] = [];
+      for (const d of qualifiedDates) {
+        if (run.length === 0 || addDaysToDateKey(run[run.length - 1], 1) === d) {
+          run.push(d);
+        } else {
+          run = [d];
+        }
+        if (run.length >= REQUIRED_DAYS) {
+          completed7Dates = run.slice(0, REQUIRED_DAYS);
+          break;
+        }
+      }
+    }
+
+    // Compute active consecutive streak ending today or yesterday (IST)
+    const todayIst = toIstDateKey(new Date());
+    const yesterdayIst = addDaysToDateKey(todayIst, -1);
+    const activeDatesDesc: string[] = [];
+    let cursor = qualifiedSet.has(todayIst)
+      ? todayIst
+      : qualifiedSet.has(yesterdayIst)
+      ? yesterdayIst
+      : '';
+
+    while (cursor && qualifiedSet.has(cursor) && activeDatesDesc.length < REQUIRED_DAYS) {
+      activeDatesDesc.push(cursor);
+      cursor = addDaysToDateKey(cursor, -1);
+    }
+    const activeDates = activeDatesDesc.reverse();
+
+    const chosenDates =
+      isClaimed && claimRecord?.streakDates?.length === REQUIRED_DAYS
+        ? claimRecord.streakDates
+        : completed7Dates.length === REQUIRED_DAYS
+        ? completed7Dates
+        : activeDates;
+
+    const todayOrdersCompleted = dailyOrdersMap.get(todayIst) || 0;
+    const todayRpPurchased = dailyRpMap.get(todayIst) || 0;
+
+    const days: DailyTaskDayProgress[] = [];
+    for (let i = 0; i < REQUIRED_DAYS; i++) {
+      const dateStr = chosenDates[i];
+      const isCurrentInProgressDay = !dateStr && i === chosenDates.length && !isClaimed && todayOrdersCompleted > 0;
+      days.push({
+        day: i + 1,
+        completed: Boolean(dateStr),
+        date: dateStr,
+        ordersCompleted: dateStr
+          ? dailyOrdersMap.get(dateStr) || 0
+          : isCurrentInProgressDay
+          ? todayOrdersCompleted
+          : 0,
+        rpPurchased: dateStr
+          ? dailyRpMap.get(dateStr) || 0
+          : isCurrentInProgressDay
+          ? todayRpPurchased
+          : 0
+      });
+    }
+
+    const completedDays = isClaimed ? REQUIRED_DAYS : Math.min(REQUIRED_DAYS, chosenDates.length);
+
+    return {
+      taskId: TASK_ID,
+      title: 'Complete 10 Buy RP Orders Daily (7 Days)',
+      requiredOrdersPerDay: REQUIRED_ORDERS_PER_DAY,
+      requiredRpPerDay: REQUIRED_ORDERS_PER_DAY,
+      requiredDays: REQUIRED_DAYS,
+      dailyRewardInr: DAILY_REWARD_INR,
+      rewardInr: REWARD_INR,
+      rewardPaise: REWARD_PAISE,
+      completedDays,
+      consecutiveStreak: completedDays,
+      isCompleted: completedDays >= REQUIRED_DAYS,
+      isClaimed,
+      claimedAt,
+      todayCompleted: todayOrdersCompleted >= REQUIRED_ORDERS_PER_DAY,
+      todayOrdersCompleted,
+      todayRpPurchased,
+      days
+    };
+  }
+
+  public claimSevenDayTaskReward(userId: string): {
+    success: boolean;
+    rewardPaise: number;
+    newBalancePaise: number;
+    taskProgress: TaskProgressStatus;
+  } {
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User not found');
+
+    if (!this.db.taskClaims) this.db.taskClaims = {};
+
+    const alreadyClaimed =
+      Boolean(this.db.taskClaims[userId]) ||
+      (this.db.ledger || []).some((l) => l.userId === userId && l.entryType === 'TASK_REWARD');
+
+    if (alreadyClaimed) {
+      throw new Error('7-Day Task Reward (₹700) has already been claimed.');
+    }
+
+    const progress = this.getUserTaskProgress(userId);
+    if (!progress.isCompleted || progress.completedDays < 7) {
+      throw new Error(
+        `Complete all 7 consecutive days (${progress.completedDays}/7 completed, min 10 completed Buy RP orders per day) before claiming ₹700.`
+      );
+    }
+
+    const rewardPaise = 70000; // ₹700.00 (₹100/day x 7 days)
+    const nowIso = new Date().toISOString();
+    const balBefore = user.wallet.availablePaise;
+    user.wallet.availablePaise += rewardPaise;
+    user.wallet.updatedAt = nowIso;
+
+    this.db.taskClaims[userId] = {
+      taskId: progress.taskId,
+      userId,
+      rewardPaise,
+      claimedAt: nowIso,
+      streakDates: progress.days.map((d) => d.date || '').filter(Boolean)
+    };
+
+    this.db.ledger.unshift({
+      id: `led_task_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: user.profile.id,
+      entryType: 'TASK_REWARD',
+      amountPaise: rewardPaise,
+      balanceBeforePaise: balBefore,
+      balanceAfterPaise: user.wallet.availablePaise,
+      description: '7-Day Daily 10 Buy RP Orders Task Reward (₹700 — ₹100/day)',
+      referenceId: `TASK-7DAY-${Date.now().toString().slice(-6)}`,
+      createdAt: nowIso
+    });
+
+    this.addAuditLog({
+      adminName: 'System Task Engine',
+      action: `7-Day Task Reward ₹700 claimed by ${user.profile.fullName}`,
+      category: 'wallets',
+      targetId: userId,
+      targetName: user.profile.fullName,
+      details: `Validated 7 consecutive days of >=10 completed Buy RP orders/day (₹100/day). Credited ₹700.00 to available wallet.`
+    });
+
+    this.save();
+
+    return {
+      success: true,
+      rewardPaise,
+      newBalancePaise: user.wallet.availablePaise,
+      taskProgress: this.getUserTaskProgress(userId)
+    };
+  }
+
+  // --- ORDER COMPLETION REWARD MILESTONES (10/20/30/40/50 -> ₹10/₹20/₹30/₹40/₹100) ---
+  private static readonly ORDER_MILESTONES: ReadonlyArray<{
+    id: string;
+    targetOrders: number;
+    rewardInr: number;
+    rewardPaise: number;
+  }> = [
+    { id: 'milestone_10', targetOrders: 10, rewardInr: 10, rewardPaise: 1000 },
+    { id: 'milestone_20', targetOrders: 20, rewardInr: 20, rewardPaise: 2000 },
+    { id: 'milestone_30', targetOrders: 30, rewardInr: 30, rewardPaise: 3000 },
+    { id: 'milestone_40', targetOrders: 40, rewardInr: 40, rewardPaise: 4000 },
+    { id: 'milestone_50', targetOrders: 50, rewardInr: 100, rewardPaise: 10000 }
+  ];
+
+  public getVerifiedCompletedOrdersCount(userId: string): number {
+    // Only approved Buy RP orders count toward Order Completion Rewards
+    return (this.db.orders || []).filter(
+      (o) => o.userId === userId && o.status === 'approved'
+    ).length;
+  }
+
+  public getUserOrderRewards(userId: string): OrderRewardsStatus {
+    const completedOrdersCount = this.getVerifiedCompletedOrdersCount(userId);
+    const userClaims = this.db.orderMilestoneClaims?.[userId] || {};
+    const userLedger = (this.db.ledger || []).filter(
+      (l) => l.userId === userId && l.entryType === 'ORDER_MILESTONE_REWARD'
+    );
+
+    let totalClaimedInr = 0;
+    let claimableCount = 0;
+
+    const milestones: OrderMilestoneItem[] = FinancialStore.ORDER_MILESTONES.map((m) => {
+      const claimRecord = userClaims[m.id];
+      const ledgerRecord = userLedger.find(
+        (l) => l.relatedOrderId === m.id || l.referenceId === m.id
+      );
+      const claimed = Boolean(claimRecord || ledgerRecord);
+      const claimedAt = claimRecord?.claimedAt || ledgerRecord?.createdAt;
+      const unlocked = completedOrdersCount >= m.targetOrders;
+      const progressPercent = Math.min(
+        100,
+        Math.round((completedOrdersCount / m.targetOrders) * 100)
+      );
+
+      if (claimed) {
+        totalClaimedInr += m.rewardInr;
+      } else if (unlocked) {
+        claimableCount += 1;
+      }
+
+      return {
+        id: m.id,
+        targetOrders: m.targetOrders,
+        rewardInr: m.rewardInr,
+        rewardPaise: m.rewardPaise,
+        unlocked,
+        claimed,
+        claimedAt,
+        progressPercent
+      };
+    });
+
+    return {
+      completedOrdersCount,
+      maxOrdersTarget: 50,
+      totalClaimedInr,
+      claimableCount,
+      milestones
+    };
+  }
+
+  public claimOrderMilestoneReward(
+    userId: string,
+    milestoneId: string
+  ): {
+    success: boolean;
+    milestoneId: string;
+    rewardPaise: number;
+    rewardInr: number;
+    newBalancePaise: number;
+    orderRewards: OrderRewardsStatus;
+  } {
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User not found');
+
+    const milestone = FinancialStore.ORDER_MILESTONES.find((m) => m.id === milestoneId);
+    if (!milestone) {
+      throw new Error('Invalid order reward milestone selected.');
+    }
+
+    if (!this.db.orderMilestoneClaims) this.db.orderMilestoneClaims = {};
+    if (!this.db.orderMilestoneClaims[userId]) this.db.orderMilestoneClaims[userId] = {};
+
+    const alreadyClaimed =
+      Boolean(this.db.orderMilestoneClaims[userId][milestone.id]) ||
+      (this.db.ledger || []).some(
+        (l) =>
+          l.userId === userId &&
+          l.entryType === 'ORDER_MILESTONE_REWARD' &&
+          (l.relatedOrderId === milestone.id || l.referenceId === milestone.id)
+      );
+
+    if (alreadyClaimed) {
+      throw new Error(
+        `₹${milestone.rewardInr} reward for completing ${milestone.targetOrders} orders has already been claimed.`
+      );
+    }
+
+    const completedOrdersCount = this.getVerifiedCompletedOrdersCount(userId);
+    if (completedOrdersCount < milestone.targetOrders) {
+      throw new Error(
+        `Complete ${milestone.targetOrders} verified Buy RP orders (${completedOrdersCount}/${milestone.targetOrders} completed) to unlock ₹${milestone.rewardInr}.`
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const balBefore = user.wallet.availablePaise;
+    user.wallet.availablePaise += milestone.rewardPaise;
+    user.wallet.updatedAt = nowIso;
+
+    this.db.orderMilestoneClaims[userId][milestone.id] = {
+      milestoneId: milestone.id,
+      userId,
+      targetOrders: milestone.targetOrders,
+      rewardPaise: milestone.rewardPaise,
+      claimedAt: nowIso
+    };
+
+    this.db.ledger.unshift({
+      id: `led_ordrew_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: user.profile.id,
+      relatedOrderId: milestone.id,
+      entryType: 'ORDER_MILESTONE_REWARD',
+      amountPaise: milestone.rewardPaise,
+      balanceBeforePaise: balBefore,
+      balanceAfterPaise: user.wallet.availablePaise,
+      description: `Order Completion Milestone (${milestone.targetOrders} Verified Buy RP Orders) Reward (₹${milestone.rewardInr})`,
+      referenceId: milestone.id,
+      createdAt: nowIso
+    });
+
+    this.addAuditLog({
+      adminName: 'System Order Reward Engine',
+      action: `Order Milestone ₹${milestone.rewardInr} (${milestone.targetOrders} Buy RP orders) claimed by ${user.profile.fullName}`,
+      category: 'wallets',
+      targetId: userId,
+      targetName: user.profile.fullName,
+      details: `Validated ${completedOrdersCount} completed & verified Buy RP orders (>= ${milestone.targetOrders}). Credited ₹${milestone.rewardInr}.00 to available wallet.`
+    });
+
+    this.save();
+
+    return {
+      success: true,
+      milestoneId: milestone.id,
+      rewardPaise: milestone.rewardPaise,
+      rewardInr: milestone.rewardInr,
+      newBalancePaise: user.wallet.availablePaise,
+      orderRewards: this.getUserOrderRewards(userId)
+    };
+  }
+
+  // --- DAILY LOGIN MONTHLY REWARD SYSTEM (₹10/DAY IF >= 1 COMPLETED ORDER ON THAT DAY) ---
+  private getUserCompletedOrdersByDateIst(userId: string): Map<string, number> {
+    const counts = new Map<string, number>();
+
+    (this.db.orders || [])
+      .filter((o) => o.userId === userId && o.status === 'approved')
+      .forEach((o) => {
+        const dateKey = toIstDateKey(o.approvedAt || o.updatedAt || o.createdAt);
+        counts.set(dateKey, (counts.get(dateKey) || 0) + 1);
+      });
+
+    (this.db.withdrawals || [])
+      .filter((w) => w.userId === userId && w.status === 'completed')
+      .forEach((w) => {
+        const dateKey = toIstDateKey(w.updatedAt || w.createdAt);
+        counts.set(dateKey, (counts.get(dateKey) || 0) + 1);
+      });
+
+    return counts;
+  }
+
+  public getUserDailyLoginStatus(userId: string): DailyLoginStatus {
+    const DAILY_REWARD_INR = 10;
+    const REQUIRED_ORDERS_PER_DAY = 1;
+    const MONTH_NAMES = [
+      'January',
+      'February',
+      'March',
+      'April',
+      'May',
+      'June',
+      'July',
+      'August',
+      'September',
+      'October',
+      'November',
+      'December'
+    ];
+
+    const todayDateKey = toIstDateKey(new Date());
+    const [yearStr, monthStr, dayStr] = todayDateKey.split('-');
+    const year = Number(yearStr);
+    const month = Number(monthStr);
+    const todayDay = Number(dayStr);
+    const monthKey = `${yearStr}-${monthStr}`;
+    const monthLabel = `${MONTH_NAMES[Math.max(0, month - 1)]} ${year}`;
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const firstDayOfWeek = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+
+    const completedMap = this.getUserCompletedOrdersByDateIst(userId);
+    const userClaims = this.db.dailyLoginClaims?.[userId] || {};
+    const ledgerClaims = (this.db.ledger || []).filter(
+      (l) => l.userId === userId && l.entryType === 'DAILY_LOGIN_REWARD'
+    );
+    const ledgerByDate = new Map<string, string>();
+    for (const l of ledgerClaims) {
+      const refDate = (l.referenceId || '').replace('DAILY-LOGIN-', '');
+      if (/^\d{4}-\d{2}-\d{2}$/.test(refDate)) {
+        ledgerByDate.set(refDate, l.createdAt);
+      }
+    }
+
+    const days: DailyLoginDayItem[] = [];
+    let claimedDaysThisMonth = 0;
+
+    for (let day = 1; day <= daysInMonth; day++) {
+      const dateKey = `${monthKey}-${String(day).padStart(2, '0')}`;
+      const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+      const ordersCompleted = completedMap.get(dateKey) || 0;
+      const isToday = day === todayDay;
+      const isPast = day < todayDay;
+      const isFuture = day > todayDay;
+      const claimRec = userClaims[dateKey];
+      const ledgerClaimedAt = ledgerByDate.get(dateKey);
+      const claimed = Boolean(claimRec || ledgerClaimedAt);
+      const claimedAt = claimRec?.claimedAt || ledgerClaimedAt;
+      const canClaim = isToday && ordersCompleted >= REQUIRED_ORDERS_PER_DAY && !claimed;
+
+      if (claimed) claimedDaysThisMonth += 1;
+
+      days.push({
+        day,
+        dateKey,
+        weekday,
+        ordersCompleted,
+        isToday,
+        isPast,
+        isFuture,
+        claimed,
+        claimedAt,
+        canClaim,
+        rewardInr: DAILY_REWARD_INR
+      });
+    }
+
+    const todayOrdersCompleted = completedMap.get(todayDateKey) || 0;
+    const todayClaimed = Boolean(userClaims[todayDateKey] || ledgerByDate.get(todayDateKey));
+    const todayEligible = todayOrdersCompleted >= REQUIRED_ORDERS_PER_DAY;
+
+    // Count consecutive claimed days ending today (or yesterday if not yet claimed today)
+    let currentStreak = 0;
+    const isClaimedOn = (dk: string) => Boolean(userClaims[dk] || ledgerByDate.has(dk));
+    let cursor = isClaimedOn(todayDateKey)
+      ? todayDateKey
+      : isClaimedOn(addDaysToDateKey(todayDateKey, -1))
+      ? addDaysToDateKey(todayDateKey, -1)
+      : '';
+    while (cursor && isClaimedOn(cursor)) {
+      currentStreak += 1;
+      cursor = addDaysToDateKey(cursor, -1);
+    }
+
+    const allClaimedKeys = new Set<string>([
+      ...Object.keys(userClaims),
+      ...Array.from(ledgerByDate.keys())
+    ]);
+    const totalClaimedAllTimeInr = allClaimedKeys.size * DAILY_REWARD_INR;
+
+    return {
+      monthKey,
+      monthLabel,
+      year,
+      month,
+      daysInMonth,
+      firstDayOfWeek,
+      todayDateKey,
+      todayDay,
+      dailyRewardInr: DAILY_REWARD_INR,
+      requiredOrdersPerDay: REQUIRED_ORDERS_PER_DAY,
+      todayOrdersCompleted,
+      todayEligible,
+      todayClaimed,
+      claimedDaysThisMonth,
+      totalEarnedThisMonthInr: claimedDaysThisMonth * DAILY_REWARD_INR,
+      totalClaimedAllTimeInr,
+      currentStreak,
+      days
+    };
+  }
+
+  public claimDailyLoginReward(userId: string): {
+    success: boolean;
+    rewardPaise: number;
+    rewardInr: number;
+    dateKey: string;
+    newBalancePaise: number;
+    dailyLogin: DailyLoginStatus;
+  } {
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User not found');
+
+    if (!this.db.dailyLoginClaims) this.db.dailyLoginClaims = {};
+    if (!this.db.dailyLoginClaims[userId]) this.db.dailyLoginClaims[userId] = {};
+
+    const todayDateKey = toIstDateKey(new Date());
+    const alreadyClaimed =
+      Boolean(this.db.dailyLoginClaims[userId][todayDateKey]) ||
+      (this.db.ledger || []).some(
+        (l) =>
+          l.userId === userId &&
+          l.entryType === 'DAILY_LOGIN_REWARD' &&
+          l.referenceId === `DAILY-LOGIN-${todayDateKey}`
+      );
+
+    if (alreadyClaimed) {
+      throw new Error(`Today's ₹10 Daily Login reward (${todayDateKey}) has already been claimed.`);
+    }
+
+    const completedMap = this.getUserCompletedOrdersByDateIst(userId);
+    const todayOrdersCount = completedMap.get(todayDateKey) || 0;
+    if (todayOrdersCount < 1) {
+      throw new Error(
+        'Complete at least 1 order today to unlock today’s ₹10 Daily Login reward.'
+      );
+    }
+
+    const rewardPaise = 1000; // ₹10.00
+    const rewardInr = 10;
+    const nowIso = new Date().toISOString();
+    const balBefore = user.wallet.availablePaise;
+    user.wallet.availablePaise += rewardPaise;
+    user.wallet.updatedAt = nowIso;
+
+    this.db.dailyLoginClaims[userId][todayDateKey] = {
+      dateKey: todayDateKey,
+      userId,
+      rewardPaise,
+      ordersCompletedOnDay: todayOrdersCount,
+      claimedAt: nowIso
+    };
+
+    this.db.ledger.unshift({
+      id: `led_dlogin_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: user.profile.id,
+      relatedOrderId: todayDateKey,
+      entryType: 'DAILY_LOGIN_REWARD',
+      amountPaise: rewardPaise,
+      balanceBeforePaise: balBefore,
+      balanceAfterPaise: user.wallet.availablePaise,
+      description: `Daily Login Reward (${todayDateKey}) — ₹10 for completing ${todayOrdersCount} order(s)`,
+      referenceId: `DAILY-LOGIN-${todayDateKey}`,
+      createdAt: nowIso
+    });
+
+    this.addAuditLog({
+      adminName: 'System Daily Login Engine',
+      action: `Daily Login ₹10 claimed by ${user.profile.fullName}`,
+      category: 'wallets',
+      targetId: userId,
+      targetName: user.profile.fullName,
+      details: `Date: ${todayDateKey} | Completed orders today: ${todayOrdersCount} (>= 1). Credited ₹10.00 to available wallet.`
+    });
+
+    this.save();
+
+    return {
+      success: true,
+      rewardPaise,
+      rewardInr,
+      dateKey: todayDateKey,
+      newBalancePaise: user.wallet.availablePaise,
+      dailyLogin: this.getUserDailyLoginStatus(userId)
+    };
+  }
+
+  public getUserUnifiedOrders(userId: string): UnifiedOrderRecord[] {
+    this.expireTimedOutBuyOrders();
+    this.expireTimedOutWithdrawals();
+    const buyList: UnifiedOrderRecord[] = (this.db.orders || [])
+      .filter((o) => o.userId === userId)
+      .map((o) => {
+        const rpAmount = Number(
+          (o.unitsEstimated || o.payUnits || (o.netAmountPaise || o.inrAmountPaise) / 100).toFixed(2)
+        );
+        const status: UnifiedOrderRecord['status'] =
+          o.status === 'approved'
+            ? 'Completed'
+            : o.status === 'failed'
+            ? 'Failed'
+            : o.status === 'rejected' || o.status === 'cancelled'
+            ? 'Rejected'
+            : 'Pending';
+        return {
+          id: o.id,
+          orderType: 'Buy RP',
+          rawType: 'buy',
+          rpAmount,
+          inrAmountPaise: o.inrAmountPaise,
+          status,
+          rawStatus: o.status,
+          createdAt: o.createdAt,
+          updatedAt: o.updatedAt,
+          reference: o.utrNumber || o.paymentReference,
+          reason: o.rejectedReason || o.adminReason
+        };
+      });
+
+    const sellList: UnifiedOrderRecord[] = (this.db.withdrawals || [])
+      .filter((w) => w.userId === userId)
+      .map((w) => {
+        const rpAmount = Number((w.unitsToSell || w.payUnits || (w.grossAmountPaise || 0) / 100).toFixed(2));
+        const status: UnifiedOrderRecord['status'] =
+          w.status === 'completed'
+            ? 'Completed'
+            : w.status === 'failed'
+            ? 'Failed'
+            : w.status === 'rejected' || w.status === 'cancelled'
+            ? 'Rejected'
+            : 'Pending';
+        return {
+          id: w.id,
+          orderType: 'Sell RP',
+          rawType: 'sell',
+          rpAmount,
+          inrAmountPaise: w.netAmountPaise || w.grossAmountPaise,
+          status,
+          rawStatus: w.status,
+          createdAt: w.createdAt,
+          updatedAt: w.updatedAt,
+          reference: w.payoutProviderRef || w.destinationAccount?.upiId || w.destinationAccount?.accountNumber,
+          reason: w.adminReason
+        };
+      });
+
+    return [...buyList, ...sellList].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }
+
   // --- GETTERS & QUERIES ---
   public getUserData(userId: string) {
+    this.expireTimedOutBuyOrders();
+    this.expireTimedOutWithdrawals();
     const user = this.db.users[userId];
     if (!user) return null;
+
+    // Ensure legacy single upiId / bankAccount profiles also expose savedWallets seamlessly
+    if (!Array.isArray(user.profile.savedWallets)) {
+      const synthesized: RegisteredSettlementWallet[] = [];
+      if (user.profile.upiId) {
+        synthesized.push({
+          id: `wallet_upi_${user.profile.id}`,
+          type: 'upi',
+          title: 'Primary UPI Wallet',
+          accountIdentifier: user.profile.upiId,
+          holderName: user.profile.upiHolderName || user.profile.fullName,
+          isDefault: true,
+          createdAt: user.profile.createdAt || new Date().toISOString()
+        });
+      }
+      if (user.profile.bankAccount?.accountNumber) {
+        synthesized.push({
+          id: `wallet_bank_${user.profile.id}`,
+          type: 'bank',
+          title: user.profile.bankAccount.bankName || 'Primary Bank Account',
+          accountIdentifier: user.profile.bankAccount.accountNumber,
+          holderName: user.profile.bankAccount.holderName || user.profile.fullName,
+          bankName: user.profile.bankAccount.bankName,
+          ifsc: user.profile.bankAccount.ifscCode,
+          isDefault: synthesized.length === 0,
+          createdAt: user.profile.createdAt || new Date().toISOString()
+        });
+      }
+      if (synthesized.length > 0) {
+        user.profile.savedWallets = synthesized;
+        this.save();
+      }
+    }
+
     // Compute Team & Referral Statistics (Strictly Referral-Only Earnings)
-    const userReferrals = (this.db.referrals || []).filter((r) => r.referrerUserId === userId);
+    const userReferrals = (this.db.referrals || [])
+      .filter((r) => r.referrerUserId === userId)
+      .map((r) => {
+        const invited = this.db.users[r.referredUserId];
+        return {
+          ...r,
+          referredUserName: invited?.profile?.fullName || `User ${(r.referredUserMobile || '').slice(-4)}`
+        };
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     const totalInvites = userReferrals.length;
     const teamEarnedPaise = userReferrals.reduce((sum, r) => sum + (r.rewardPaise || 0), 0);
+
+    const recentOrders = this.db.orders
+      .filter((o) => o.userId === userId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const recentWithdrawals = this.db.withdrawals
+      .filter((w) => w.userId === userId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const fallbackLedgerDesc = (l: LedgerEntry): string => {
+      if (l.description && l.description.trim()) return l.description;
+      if (l.entryType === 'BUY_CREDIT') return `Buy RP Order ${l.referenceId || l.relatedOrderId || ''} credited`.trim();
+      if (l.entryType === 'FIRST_DEPOSIT_REWARD') return '1st Deposit Starter Program Bonus (₹150)';
+      if (l.entryType === 'DAILY_LOGIN_REWARD') return 'Daily Login Reward (₹10)';
+      if (l.entryType === 'TASK_REWARD') return '7-Day Task Milestone Reward';
+      if (l.entryType === 'ORDER_MILESTONE_REWARD') return 'Order Completion Milestone Reward';
+      if (l.entryType === 'REFERRAL_REWARD') return 'Referral Invite Bonus';
+      if (l.entryType === 'SELL_HOLD') return `Withdrawal ${l.referenceId || ''} funds reserved`.trim();
+      if (l.entryType === 'SELL_COMPLETE') return `Withdrawal ${l.referenceId || ''} completed`.trim();
+      if (l.entryType === 'SELL_REFUND') return `Withdrawal ${l.referenceId || ''} refunded`.trim();
+      return l.entryType || 'Wallet Transaction';
+    };
+
+    const recentLedger = this.db.ledger
+      .filter((l) => l.userId === userId)
+      .map((l) => ({
+        ...l,
+        description: fallbackLedgerDesc(l)
+      }))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
     return {
       profile: user.profile,
       wallet: user.wallet,
-      recentOrders: this.db.orders.filter((o) => o.userId === userId),
-      recentWithdrawals: this.db.withdrawals.filter((w) => w.userId === userId),
-      recentLedger: this.db.ledger.filter((l) => l.userId === userId),
+      recentOrders,
+      recentWithdrawals,
+      recentLedger,
+      orderRewards: this.getUserOrderRewards(userId),
+      taskProgress: this.getUserTaskProgress(userId),
+      dailyLogin: this.getUserDailyLoginStatus(userId),
+      unifiedOrders: this.getUserUnifiedOrders(userId),
       teamStats: {
         totalInvites,
         totalEarnedPaise: teamEarnedPaise,
@@ -1097,6 +2881,8 @@ export class FinancialStore {
 
   // --- COMPREHENSIVE ADMIN OVERVIEW & CHARTS ---
   public getComprehensiveAdminOverview(): AdminDashboardOverviewData {
+    this.expireTimedOutBuyOrders();
+    this.expireTimedOutWithdrawals();
     const usersList = Object.values(this.db.users);
     const totalRegisteredUsers = usersList.length;
     const totalActiveUsers = usersList.filter(u => u.profile.accountStatus === 'active').length;
@@ -1259,7 +3045,7 @@ export class FinancialStore {
       userId,
       entryType: 'ADMIN_ADJUSTMENT',
       type: isCredit ? 'deposit' : 'fee',
-      amountPaise: Math.abs(deltaPaise),
+      amountPaise: deltaPaise,
       balanceBeforePaise: balBefore,
       balanceAfterPaise: newBal,
       description: `Manual Wallet Adjustment by Admin: ${reason}`,
@@ -1314,13 +3100,16 @@ export class FinancialStore {
 
   // --- BUY RP ORDERS MANAGEMENT ---
   public getAllBuyOrders(): BuyOrder[] {
+    this.expireTimedOutBuyOrders();
     return this.db.orders || [];
   }
 
   public approveBuyOrder(orderId: string, utr?: string, adminName: string = 'SuperAdmin') {
+    this.expireTimedOutBuyOrders();
     const order = (this.db.orders || []).find(o => o.id === orderId);
     if (!order) throw new Error('Buy RP Order not found');
     if (order.status === 'approved') throw new Error('Order is already approved');
+    if (order.status === 'failed') throw new Error('Cannot approve an expired/failed order');
 
     const user = this.db.users[order.userId];
     if (!user) throw new Error('User associated with order not found');
@@ -1333,23 +3122,26 @@ export class FinancialStore {
       order.paymentReference = utr;
     }
 
-    // Credit to user wallet atomically
+    // Credit to user wallet atomically (including extra commission earned)
     const balBefore = user.wallet.availablePaise;
-    user.wallet.availablePaise += order.inrAmountPaise;
+    const creditPaise = order.netAmountPaise || order.inrAmountPaise;
+    const commissionPaise = Math.max(0, creditPaise - order.inrAmountPaise);
+    user.wallet.availablePaise += creditPaise;
     user.wallet.totalDepositedPaise += order.inrAmountPaise;
+    user.wallet.totalEarnedPaise += commissionPaise;
     user.wallet.updatedAt = new Date().toISOString();
 
-    const units = order.unitsEstimated || order.payUnits || Math.round(order.inrAmountPaise / 100);
+    const units = order.unitsEstimated || order.payUnits || Number((creditPaise / 100).toFixed(2));
 
     this.db.ledger.unshift({
       id: `led_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       userId: user.profile.id,
       entryType: 'BUY_CREDIT',
       type: 'deposit',
-      amountPaise: order.inrAmountPaise,
+      amountPaise: creditPaise,
       balanceBeforePaise: balBefore,
       balanceAfterPaise: user.wallet.availablePaise,
-      description: `Buy RP Order ${order.id} approved. Credited ${units} RP (₹${(order.inrAmountPaise / 100).toFixed(2)})`,
+      description: `Buy RP Order ${order.id} approved. Credited ${units} RP (₹${(creditPaise / 100).toFixed(2)})`,
       referenceId: order.id,
       createdAt: new Date().toISOString()
     });
@@ -1360,7 +3152,7 @@ export class FinancialStore {
       category: 'buy_rp',
       targetId: order.id,
       targetName: user.profile.fullName,
-      details: `Credited ${units} RP (₹${(order.inrAmountPaise / 100).toFixed(2)}) | UTR: ${order.utrNumber || order.paymentReference || 'N/A'}`
+      details: `Credited ${units} RP (₹${(creditPaise / 100).toFixed(2)}, +₹${(commissionPaise / 100).toFixed(2)} commission) | UTR: ${order.utrNumber || order.paymentReference || 'N/A'}`
     });
 
     this.save();
@@ -1392,6 +3184,7 @@ export class FinancialStore {
 
   // --- SELL RP / PAYOUTS MANAGEMENT ---
   public getAllWithdrawals(): SellWithdrawRequest[] {
+    this.expireTimedOutWithdrawals();
     return this.db.withdrawals || [];
   }
 
