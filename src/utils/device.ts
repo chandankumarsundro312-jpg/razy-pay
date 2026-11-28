@@ -17,12 +17,22 @@ export function isRunningInWebViewOrApp(): boolean {
       params.get('env') === 'apk' ||
       params.get('platform') === 'android'
     ) {
+      try {
+        sessionStorage.setItem('razypay_is_apk', '1');
+      } catch {}
+      return true;
+    }
+    if (sessionStorage.getItem('razypay_is_apk') === '1') {
       return true;
     }
   } catch {}
 
-  // 2. Standalone display mode (installed APK / TWA / PWA)
-  if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) {
+  // 2. Standalone / TWA display mode (installed APK / TWA / PWA)
+  if (
+    window.matchMedia &&
+    (window.matchMedia('(display-mode: standalone)').matches ||
+      window.matchMedia('(display-mode: fullscreen)').matches)
+  ) {
     return true;
   }
   if ((window.navigator as any).standalone === true) {
@@ -35,7 +45,7 @@ export function isRunningInWebViewOrApp(): boolean {
     /\bwv\b/i.test(ua) ||
     /Version\/[0-9.]+\s+(?:Mobile\s+)?(?:Safari\/[0-9.]+\s+)?Chrome\/[0-9.]+/i.test(ua) ||
     /Android.*Version\/[0-9.]+/i.test(ua) ||
-    /ReactNativeWebView|Capacitor|Cordova|RushPayApp|XYRPayApp|XYRPAY|Web2App|Website2APK|Hermit|GoNative|Appgyver/i.test(ua);
+    /ReactNativeWebView|Capacitor|Cordova|RazyPayApp|RAZYPAY|RushPayApp|XYRPayApp|XYRPAY|Web2App|Website2APK|Appilix|WebViewGold|AppsGeyser|Kodular|Thunkable|Hermit|GoNative|Median|Appgyver/i.test(ua);
 
   if (isWebView) {
     return true;
@@ -44,16 +54,23 @@ export function isRunningInWebViewOrApp(): boolean {
   // 4. Android native JavaScript interface
   if (
     (window as any).Android ||
+    (window as any).AndroidInterface ||
     (window as any).JSBridge ||
     (window as any).isNativeApp ||
     (window as any).isAndroidApp ||
-    (window as any).XYRPAY_APP
+    (window as any).RAZYPAY_APP ||
+    (window as any).XYRPAY_APP ||
+    (window as any).flutter_inappwebview ||
+    (window as any).ReactNativeWebView
   ) {
     return true;
   }
 
   // 5. Android app referrer
   if (document.referrer && (document.referrer.startsWith('android-app://') || document.referrer.includes('upload-apk'))) {
+    try {
+      sessionStorage.setItem('razypay_is_apk', '1');
+    } catch {}
     return true;
   }
 

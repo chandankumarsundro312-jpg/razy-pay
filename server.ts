@@ -1919,7 +1919,11 @@ function resolveApkSource(): { type: 'file'; filePath: string; filename: string 
     }
   }
 
-  const envUrl = (process.env.APK_DOWNLOAD_URL || process.env.RAZY_APK_URL || '').trim();
+  const envUrl = (
+    process.env.APK_DOWNLOAD_URL ||
+    process.env.RAZY_APK_URL ||
+    'https://github.com/chandankumarsundro312-jpg/RAZY---PAY-/raw/refs/heads/main/app-release%20(1).apk'
+  ).trim();
   if (envUrl) {
     try {
       const parsed = new URL(envUrl);

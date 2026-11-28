@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useMemo } from 'react';
 import {
   Zap,
   ArrowRight,
@@ -6,12 +6,13 @@ import {
   Home,
   User,
   ArrowUpRight,
-  Download,
-  RefreshCw,
-  CheckCircle2,
-  AlertCircle
+  Download
 } from 'lucide-react';
 import { ExchangeRateConfig, RushPayPlatformConfig } from '../../types/rushpay';
+import { isRunningInWebViewOrApp } from '../../utils/device';
+
+const APK_DOWNLOAD_LINK =
+  'https://github.com/chandankumarsundro312-jpg/RAZY---PAY-/raw/refs/heads/main/app-release%20(1).apk';
 
 interface RushLandingProps {
   rates: ExchangeRateConfig;
@@ -23,86 +24,12 @@ interface RushLandingProps {
 }
 
 export const RushLanding: React.FC<RushLandingProps> = ({
-  rates,
-  config,
   onOpenLogin,
   onOpenRegister,
   onOpenDashboard,
   isLoggedIn
 }) => {
-  const [apkAvailable, setApkAvailable] = useState<boolean | null>(null);
-  const [apkDownloading, setApkDownloading] = useState<boolean>(false);
-  const [apkNotice, setApkNotice] = useState<{ type: 'success' | 'info'; text: string } | null>(null);
-  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any>(null);
-
-  useEffect(() => {
-    let active = true;
-    fetch('/api/app/apk-info')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!active) return;
-        setApkAvailable(Boolean(data?.available));
-      })
-      .catch(() => {
-        if (active) setApkAvailable(false);
-      });
-
-    const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredInstallPrompt(e);
-    };
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-
-    return () => {
-      active = false;
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    };
-  }, []);
-
-  const handleDownloadApk = async () => {
-    setApkNotice(null);
-    setApkDownloading(true);
-    try {
-      let isAvailable = apkAvailable;
-      if (isAvailable === null) {
-        const res = await fetch('/api/app/apk-info');
-        const data = res.ok ? await res.json() : null;
-        isAvailable = Boolean(data?.available);
-        setApkAvailable(isAvailable);
-      }
-
-      if (isAvailable) {
-        const link = document.createElement('a');
-        link.href = '/api/download-apk';
-        link.setAttribute('download', 'RAZY-PAY.apk');
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        setApkNotice({ type: 'success', text: 'RAZY-PAY.apk download started!' });
-        return;
-      }
-
-      if (deferredInstallPrompt) {
-        deferredInstallPrompt.prompt();
-        await deferredInstallPrompt.userChoice;
-        setDeferredInstallPrompt(null);
-        setApkNotice({ type: 'success', text: 'App installation started on your device.' });
-        return;
-      }
-
-      setApkNotice({
-        type: 'info',
-        text: 'APK file abhi upload nahi hui hai. Apni signed .apk file ya direct APK link add karein.'
-      });
-    } catch {
-      setApkNotice({
-        type: 'info',
-        text: 'APK download abhi available nahi hai. Kripya thodi der baad try karein.'
-      });
-    } finally {
-      setApkDownloading(false);
-    }
-  };
+  const isRunningInApk = useMemo(() => isRunningInWebViewOrApp(), []);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white">
@@ -147,89 +74,24 @@ export const RushLanding: React.FC<RushLandingProps> = ({
                 <span>REGISTER</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
-              <button
-                type="button"
-                onClick={handleDownloadApk}
-                disabled={apkDownloading}
-                className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-amber-500/15 via-orange-500/15 to-amber-500/15 hover:from-amber-500/25 hover:to-orange-500/25 text-amber-300 font-black text-sm uppercase tracking-wider shadow-lg shadow-amber-950/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-amber-400/40 disabled:opacity-60"
-              >
-                {apkDownloading ? (
-                  <>
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>DOWNLOADING APK...</span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-4 h-4" />
-                    <span>DOWNLOAD APK</span>
-                  </>
-                )}
-              </button>
-              {apkNotice && (
-                <div
-                  className={`w-full p-3 rounded-2xl border text-xs font-medium flex items-start gap-2 text-left ${
-                    apkNotice.type === 'success'
-                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                      : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
-                  }`}
+              {!isRunningInApk && (
+                <a
+                  href={APK_DOWNLOAD_LINK}
+                  download="RAZY-PAY.apk"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-amber-500/15 via-orange-500/15 to-amber-500/15 hover:from-amber-500/25 hover:to-orange-500/25 text-amber-300 font-black text-sm uppercase tracking-wider shadow-lg shadow-amber-950/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-amber-400/40"
                 >
-                  {apkNotice.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
-                  )}
-                  <span>{apkNotice.text}</span>
-                </div>
+                  <Download className="w-4 h-4" />
+                  <span>DOWNLOAD</span>
+                </a>
               )}
             </div>
           </div>
         </div>
       </section>
 
-      {/* Bottom Navigation Bar (Navigation Niche) */}
-      <nav className="fixed bottom-0 left-0 right-0 z-50 bg-slate-900/95 backdrop-blur-lg border-t border-slate-800 px-4 py-2 shadow-2xl">
-        <div className="max-w-md mx-auto grid grid-cols-4 gap-1">
-          {/* 1. HOME */}
-          <button
-            type="button"
-            onClick={isLoggedIn ? onOpenDashboard : () => {}}
-            className="flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-blue-400 bg-blue-500/10 font-black transition-all cursor-pointer"
-          >
-            <Home className="w-5 h-5 mb-0.5" />
-            <span className="text-[10px] tracking-wider uppercase">HOME</span>
-          </button>
-
-          {/* 2. BUY RP */}
-          <button
-            type="button"
-            onClick={isLoggedIn ? onOpenDashboard : onOpenLogin}
-            className="flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-slate-400 hover:text-slate-200 font-semibold transition-all cursor-pointer"
-          >
-            <ArrowUpRight className="w-5 h-5 mb-0.5" />
-            <span className="text-[10px] tracking-wider uppercase">BUY RP</span>
-          </button>
-
-          {/* 3. SELL RP */}
-          <button
-            type="button"
-            onClick={isLoggedIn ? onOpenDashboard : onOpenLogin}
-            className="flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-slate-400 hover:text-slate-200 font-semibold transition-all cursor-pointer"
-          >
-            <ArrowDownLeft className="w-5 h-5 mb-0.5" />
-            <span className="text-[10px] tracking-wider uppercase">SELL RP</span>
-          </button>
-
-          {/* 4. PROFILE */}
-          <button
-            type="button"
-            onClick={isLoggedIn ? onOpenDashboard : onOpenLogin}
-            className="flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-slate-400 hover:text-slate-200 font-semibold transition-all cursor-pointer"
-          >
-            <User className="w-5 h-5 mb-0.5" />
-            <span className="text-[10px] tracking-wider uppercase">PROFILE</span>
-          </button>
-        </div>
-      </nav>
+      {/* Bottom Navigation Bar (HOME, BUY RP, SELL RP, PROFILE) hidden on Login/Register screen per user request */}
     </div>
   );
 };
