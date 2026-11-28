@@ -25,6 +25,8 @@ import {
   Plus,
   Send,
   Eye,
+  EyeOff,
+  KeyRound,
   Lock,
   Unlock,
   CreditCard,
@@ -84,6 +86,25 @@ type AdminTab =
   | 'staff'
   | 'tickets'
   | 'logs';
+
+const formatTxDateTime = (input?: string | Date): string => {
+  if (!input) return '—';
+  const dateObj = typeof input === 'string' ? new Date(input) : input;
+  if (Number.isNaN(dateObj.getTime())) return '—';
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    }).format(dateObj);
+  } catch {
+    return dateObj.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+  }
+};
 
 export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDashboardProps) {
   // Navigation & UI state
@@ -147,6 +168,13 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const [walletAdjustDirection, setWalletAdjustDirection] = useState<'add' | 'deduct'>('add');
   const [walletAdjustReason, setWalletAdjustReason] = useState<string>('');
   const [isSubmittingAdjust, setIsSubmittingAdjust] = useState(false);
+
+  // Change User Password Modal State
+  const [changePasswordModal, setChangePasswordModal] = useState<{ userId: string; userName: string; mobile: string } | null>(null);
+  const [newUserPassword, setNewUserPassword] = useState<string>('');
+  const [confirmUserPassword, setConfirmUserPassword] = useState<string>('');
+  const [showNewPassword, setShowNewPassword] = useState<boolean>(false);
+  const [isSubmittingPassword, setIsSubmittingPassword] = useState(false);
 
   // Buy Order Details Modal (Screenshot Preview)
   const [selectedOrderProof, setSelectedOrderProof] = useState<BuyOrder | null>(null);
@@ -354,6 +382,50 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
       showToast(err.message || 'Wallet adjustment failed', 'error');
     } finally {
       setIsSubmittingAdjust(false);
+    }
+  };
+
+  // 3b. Admin Change User Password
+  const handleChangeUserPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!changePasswordModal) return;
+
+    if (newUserPassword.length < 4) {
+      showToast('Password must be at least 4 characters long', 'error');
+      return;
+    }
+    if (newUserPassword !== confirmUserPassword) {
+      showToast('Passwords do not match', 'error');
+      return;
+    }
+
+    setIsSubmittingPassword(true);
+    try {
+      const res = await rushApi.changeUserPassword(
+        adminToken,
+        changePasswordModal.userId,
+        newUserPassword
+      );
+      const targetUser = usersList.find((u) => u.profile.id === changePasswordModal.userId);
+      if (res?.profile) {
+        syncUserToFirestore(
+          {
+            profile: res.profile,
+            wallet: res.userSnapshot?.wallet || targetUser?.wallet
+          },
+          res.syncVerifier
+        ).catch(() => {});
+      }
+      showToast(`Password updated successfully for ${changePasswordModal.userName}!`);
+      setChangePasswordModal(null);
+      setNewUserPassword('');
+      setConfirmUserPassword('');
+      setShowNewPassword(false);
+      fetchAllData();
+    } catch (err: any) {
+      showToast(err.message || 'Failed to update user password', 'error');
+    } finally {
+      setIsSubmittingPassword(false);
     }
   };
 
@@ -1437,6 +1509,10 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                             </button>{' '}
                             • UTR: {order.utrNumber || order.paymentReference || 'Awaiting'}
                           </p>
+                          <p className="text-slate-500 text-[10px] font-mono mt-0.5 flex items-center gap-1">
+                            <Clock className="w-3 h-3 shrink-0" />
+                            <span>{formatTxDateTime(order.createdAt)}</span>
+                          </p>
                         </div>
                         <div className="text-right">
                           <p className="font-mono font-bold text-emerald-400">
@@ -1500,6 +1576,10 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                               {w.userName}
                             </button>{' '}
                             • {w.destinationUpiId || w.destinationAccount?.upiId || w.bankAccountNumber || w.destinationAccount?.accountNumber || 'N/A'}
+                          </p>
+                          <p className="text-slate-500 text-[10px] font-mono mt-0.5 flex items-center gap-1">
+                            <Clock className="w-3 h-3 shrink-0" />
+                            <span>{formatTxDateTime(w.createdAt)}</span>
                           </p>
                         </div>
                         <div className="text-right">
@@ -1704,6 +1784,26 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                                     <DollarSign className="w-3.5 h-3.5" />
                                   </button>
 
+                                  {/* Change User Password */}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setNewUserPassword('');
+                                      setConfirmUserPassword('');
+                                      setShowNewPassword(false);
+                                      setChangePasswordModal({
+                                        userId: u.profile.id,
+                                        userName: u.profile.fullName,
+                                        mobile: u.profile.mobile
+                                      });
+                                    }}
+                                    title="Change User Password"
+                                    className="p-1.5 rounded-lg bg-purple-600/30 hover:bg-purple-600/50 text-purple-300 hover:text-white border border-purple-500/30 cursor-pointer"
+                                  >
+                                    <KeyRound className="w-3.5 h-3.5" />
+                                  </button>
+
                                   {/* Freeze / Unfreeze Account */}
                                   <button
                                     type="button"
@@ -1796,6 +1896,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                     <thead className="bg-[#0e162b] text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800">
                       <tr>
                         <th className="py-3 px-4">Order ID</th>
+                        <th className="py-3 px-4">Date &amp; Time</th>
                         <th className="py-3 px-4">User Details</th>
                         <th className="py-3 px-4">RP & INR Amount</th>
                         <th className="py-3 px-4">Payment UTR / Ref</th>
@@ -1806,7 +1907,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                     <tbody className="divide-y divide-slate-800/60 font-sans">
                       {filteredBuyOrders.length === 0 ? (
                         <tr>
-                          <td colSpan={6} className="py-8 text-center text-slate-500">
+                          <td colSpan={7} className="py-8 text-center text-slate-500">
                             No Buy RP orders found.
                           </td>
                         </tr>
@@ -1815,6 +1916,10 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                           <tr key={order.id} className="hover:bg-slate-800/40 transition-colors">
                             <td className="py-3.5 px-4">
                               <span className="font-mono font-bold text-white text-sm">{order.id}</span>
+                            </td>
+
+                            <td className="py-3.5 px-4 font-mono text-[11px] text-slate-300 whitespace-nowrap">
+                              {formatTxDateTime(order.createdAt)}
                             </td>
 
                             <td className="py-3.5 px-4">
@@ -1981,6 +2086,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                     <thead className="bg-[#0e162b] text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800">
                       <tr>
                         <th className="py-3 px-4">Payout ID</th>
+                        <th className="py-3 px-4">Date &amp; Time</th>
                         <th className="py-3 px-4">User Details</th>
                         <th className="py-3 px-4">RP & Payout Amount</th>
                         <th className="py-3 px-4">Disbursement Destination</th>
@@ -1991,7 +2097,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                     <tbody className="divide-y divide-slate-800/60 font-sans">
                       {filteredSellOrders.length === 0 ? (
                         <tr>
-                          <td colSpan={6} className="py-8 text-center text-slate-500">
+                          <td colSpan={7} className="py-8 text-center text-slate-500">
                             No Sell RP requests found.
                           </td>
                         </tr>
@@ -2000,6 +2106,10 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                           <tr key={w.id} className="hover:bg-slate-800/40 transition-colors">
                             <td className="py-3.5 px-4">
                               <span className="font-mono font-bold text-white text-sm">{w.id}</span>
+                            </td>
+
+                            <td className="py-3.5 px-4 font-mono text-[11px] text-slate-300 whitespace-nowrap">
+                              {formatTxDateTime(w.createdAt)}
                             </td>
 
                             <td className="py-3.5 px-4">
@@ -2985,6 +3095,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#0e162b] text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800">
                       <tr>
+                        <th className="py-3 px-4">Date &amp; Time</th>
                         <th className="py-3 px-4">Admin Actor</th>
                         <th className="py-3 px-4">Category</th>
                         <th className="py-3 px-4">Action Summary</th>
@@ -2995,13 +3106,17 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                     <tbody className="divide-y divide-slate-800/60 font-mono">
                       {filteredAuditLogs.length === 0 ? (
                         <tr>
-                          <td colSpan={5} className="py-8 text-center text-slate-500 font-sans">
+                          <td colSpan={6} className="py-8 text-center text-slate-500 font-sans">
                             No audit logs found.
                           </td>
                         </tr>
                       ) : (
                         filteredAuditLogs.map((log) => (
                           <tr key={log.id} className="hover:bg-slate-800/40 transition-colors">
+                            <td className="py-3 px-4 text-[11px] text-slate-400 whitespace-nowrap">
+                              {formatTxDateTime(log.timestamp)}
+                            </td>
+
                             <td className="py-3 px-4">
                               <span className="font-bold text-blue-400">{log.adminName}</span>
                             </td>
@@ -3234,6 +3349,9 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                             <div className="text-[10px] text-slate-400 font-mono truncate">
                               UTR: {o.utrNumber || o.paymentReference || 'None'}
                             </div>
+                            <div className="text-[9px] text-slate-500 font-mono mt-0.5">
+                              {formatTxDateTime(o.createdAt)}
+                            </div>
                           </div>
                           <div className="text-right shrink-0">
                             <div className="font-mono font-bold text-emerald-400 text-[11px]">
@@ -3278,6 +3396,9 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                             <div className="font-mono font-bold text-white text-[11px] truncate">{w.id}</div>
                             <div className="text-[10px] text-cyan-300 font-mono truncate">
                               {w.destinationUpiId || w.destinationAccount?.upiId || w.bankAccountNumber || w.destinationAccount?.accountNumber || 'N/A'}
+                            </div>
+                            <div className="text-[9px] text-slate-500 font-mono mt-0.5">
+                              {formatTxDateTime(w.createdAt)}
                             </div>
                           </div>
                           <div className="text-right shrink-0 flex flex-col items-end gap-1">
@@ -3350,7 +3471,25 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewUserPassword('');
+                      setConfirmUserPassword('');
+                      setShowNewPassword(false);
+                      setChangePasswordModal({
+                        userId: uProfile.id,
+                        userName: uProfile.fullName,
+                        mobile: uProfile.mobile
+                      });
+                      setSelectedUserForDetail(null);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-purple-600/30 hover:bg-purple-600/50 border border-purple-500/40 text-purple-200 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Change Password</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -3493,6 +3632,99 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
       )}
 
       {/* =====================================================================
+          MODAL 2B: CHANGE USER PASSWORD MODAL
+         ===================================================================== */}
+      {changePasswordModal && (
+        <div
+          onClick={() => setChangePasswordModal(null)}
+          className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-[#090e1c] border border-purple-500/40 rounded-3xl p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <KeyRound className="w-5 h-5 text-purple-400" />
+                  Change User Password
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  User: <span className="text-slate-200 font-bold">{changePasswordModal.userName}</span> ({changePasswordModal.mobile})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChangePasswordModal(null)}
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleChangeUserPasswordSubmit} className="space-y-4">
+              <div>
+                <label className="text-xs font-semibold text-slate-300 block mb-1">
+                  New Password (min 4 characters):
+                </label>
+                <div className="relative">
+                  <input
+                    type={showNewPassword ? 'text' : 'password'}
+                    value={newUserPassword}
+                    onChange={(e) => setNewUserPassword(e.target.value)}
+                    placeholder="Enter new password"
+                    minLength={4}
+                    required
+                    className="w-full px-3.5 py-2.5 pr-10 rounded-xl bg-slate-900 border border-slate-700 font-mono text-sm text-white focus:outline-none focus:border-purple-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword((prev) => !prev)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white cursor-pointer"
+                    title={showNewPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-300 block mb-1">
+                  Confirm New Password:
+                </label>
+                <input
+                  type={showNewPassword ? 'text' : 'password'}
+                  value={confirmUserPassword}
+                  onChange={(e) => setConfirmUserPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  minLength={4}
+                  required
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 font-mono text-sm text-white focus:outline-none focus:border-purple-500"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setChangePasswordModal(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingPassword}
+                  className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-60 text-white font-bold text-xs shadow-lg shadow-purple-600/30 transition-all cursor-pointer"
+                >
+                  {isSubmittingPassword ? 'Updating...' : 'Update Password'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
           MODAL 3: BUY ORDER PROOF & APPROVAL MODAL
          ===================================================================== */}
       {selectedOrderProof && (
@@ -3504,7 +3736,9 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   <ArrowDownLeft className="w-5 h-5 text-emerald-400" />
                   Buy Order Review & Clearance
                 </h3>
-                <p className="text-xs text-slate-400 font-mono mt-0.5">{selectedOrderProof.id}</p>
+                <p className="text-xs text-slate-400 font-mono mt-0.5">
+                  {selectedOrderProof.id} • {formatTxDateTime(selectedOrderProof.createdAt)}
+                </p>
               </div>
               <button
                 onClick={() => setSelectedOrderProof(null)}

@@ -25,6 +25,7 @@ import {
   DailyLoginStatus,
   RegisteredSettlementWallet
 } from '../types/rushpay';
+import { serverFirestoreSync, CloudHydrationBundle } from './serverFirestoreSync';
 
 const BASE_DATA_DIR = process.env.VERCEL ? path.join('/tmp', 'rushpay-data') : path.join(process.cwd(), 'data');
 const DATA_DIR = BASE_DATA_DIR;
@@ -79,7 +80,26 @@ export interface RushPayDatabase {
       verificationTokenHash?: string;
     }
   >;
-  taskClaims?: Record<string, { taskId: string; userId: string; rewardPaise: number; claimedAt: string; streakDates: string[] }>;
+  taskClaims?: Record<
+    string,
+    {
+      taskId: string;
+      userId: string;
+      rewardPaise: number;
+      claimedAt: string;
+      streakDates: string[];
+      isFullLumpSum?: boolean;
+      dailyClaims?: Record<
+        string,
+        {
+          day: number;
+          date: string;
+          rewardPaise: number;
+          claimedAt: string;
+        }
+      >;
+    }
+  >;
   orderMilestoneClaims?: Record<
     string,
     Record<
@@ -191,11 +211,350 @@ function addDaysToDateKey(dateKey: string, deltaDays: number): string {
 
 export class FinancialStore {
   private db: RushPayDatabase;
+  private cloudReadyPromise: Promise<void>;
+  private lastCloudRefreshMs = 0;
 
   constructor() {
     this.db = this.load();
     this.migrateLegacyRushPayDb();
     this.seedDefaults();
+    this.cloudReadyPromise = this.hydrateAllFromCloud(true).catch(() => {});
+  }
+
+  public async waitForInitialCloudHydration(timeoutMs = 2500): Promise<void> {
+    await Promise.race([
+      this.cloudReadyPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))
+    ]);
+  }
+
+  public async flushCloudSyncNow(timeoutMs = 1500): Promise<void> {
+    await serverFirestoreSync.flushNow(this.db, timeoutMs);
+  }
+
+  public async hydrateAllFromCloud(force = false): Promise<void> {
+    if (!serverFirestoreSync.isEnabled()) return;
+    const now = Date.now();
+    if (!force && now - this.lastCloudRefreshMs < 20_000) return;
+    this.lastCloudRefreshMs = now;
+
+    const bundle = await serverFirestoreSync.fetchAllCloudCollections();
+    if (!bundle) {
+      serverFirestoreSync.scheduleSync(this.db);
+      return;
+    }
+
+    const merged = this.mergeCloudBundle(bundle);
+    if (merged > 0) {
+      this.save(true);
+    }
+    // Push any local-only records (new or migrated) up to Cloud Firestore
+    serverFirestoreSync.scheduleSync(this.db);
+  }
+
+  public async ensureMobileHydratedFromCloud(mobile: string): Promise<boolean> {
+    const cleanMobile = String(mobile || '').trim().replace(/\D/g, '');
+    if (cleanMobile.length < 10) return false;
+
+    await this.waitForInitialCloudHydration(2000);
+    if (this.hasMobile(cleanMobile)) return true;
+    if (!serverFirestoreSync.isEnabled()) return false;
+
+    const single = await serverFirestoreSync.fetchSingleUserBundleByMobile(cleanMobile);
+    if (!single || (!single.userDoc && !single.credentialDoc)) return false;
+
+    const merged = this.mergeCloudBundle({
+      users: single.userDoc ? [single.userDoc] : [],
+      credentials: single.credentialDoc ? [single.credentialDoc] : [],
+      orders: single.orders || [],
+      withdrawals: single.withdrawals || [],
+      ledger: single.ledger || [],
+      referrals: single.referrals || [],
+      notifications: [],
+      auditLogs: [],
+      platformConfig: null,
+      exchangeRates: null
+    });
+
+    if (merged > 0) {
+      this.save(true);
+    }
+    return this.hasMobile(cleanMobile);
+  }
+
+  private mergeCloudBundle(bundle: CloudHydrationBundle): number {
+    let mergedCount = 0;
+
+    const credByUserId = new Map<string, Record<string, any>>();
+    const credByMobile = new Map<string, Record<string, any>>();
+    for (const c of bundle.credentials || []) {
+      const m = String(c.mobile || c.id || '').replace(/\D/g, '');
+      if (m.length >= 10) credByMobile.set(m, c);
+      if (c.userId) credByUserId.set(String(c.userId), c);
+    }
+
+    const parseTime = (iso?: string): number => {
+      if (!iso) return 0;
+      const t = new Date(iso).getTime();
+      return Number.isFinite(t) ? t : 0;
+    };
+
+    // 1. Merge Users
+    for (const uDoc of bundle.users || []) {
+      const rawProfile = uDoc.profile && typeof uDoc.profile === 'object' ? uDoc.profile : null;
+      const uid = String(rawProfile?.id || uDoc.id || '');
+      const cleanMobile = String(rawProfile?.mobile || uDoc.mobile || '').replace(/\D/g, '');
+      if (!uid || cleanMobile.length < 10) continue;
+
+      const cred = credByUserId.get(uid) || credByMobile.get(cleanMobile);
+      const existingUid = this.db.mobileIndex[cleanMobile] || uid;
+      const existing = this.db.users[existingUid];
+
+      const cloudSalt = uDoc.serverSalt || cred?.serverSalt || '';
+      const cloudPassHash = uDoc.serverPasswordHash || cred?.serverPasswordHash || '';
+      const cloudVerifierSalt = uDoc.verifierSalt || cred?.verifierSalt || undefined;
+      const cloudVerifierHash = uDoc.verifierHash || cred?.verifierHash || undefined;
+
+      if (!existing) {
+        const refCode =
+          rawProfile?.referralCode ||
+          uDoc.referralCode ||
+          `RP-${cleanMobile.slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+        const profile: UserProfile = {
+          ...(rawProfile || {}),
+          id: uid,
+          mobile: cleanMobile,
+          email: rawProfile?.email || `${cleanMobile}@user.razypay.network`,
+          fullName: rawProfile?.fullName || uDoc.name || cred?.fullName || `User ${cleanMobile.slice(-4)}`,
+          role: rawProfile?.role === 'admin' ? 'admin' : 'user',
+          accountStatus: rawProfile?.accountStatus || 'active',
+          kycStatus: rawProfile?.kycStatus || 'pending',
+          referralCode: refCode,
+          referredBy: rawProfile?.referredBy || uDoc.referredBy || undefined,
+          hasPin: Boolean(rawProfile?.hasPin),
+          failedPinAttempts: Number(rawProfile?.failedPinAttempts || 0),
+          createdAt: rawProfile?.createdAt || uDoc.createdAt || new Date().toISOString(),
+          lastLoginAt: rawProfile?.lastLoginAt || uDoc.updatedAt || new Date().toISOString(),
+          twoFactorEnabled: Boolean(rawProfile?.twoFactorEnabled)
+        };
+
+        const rawWallet = uDoc.wallet && typeof uDoc.wallet === 'object' ? uDoc.wallet : {};
+        const wallet: WalletBalances = {
+          availablePaise: Math.max(0, Number(rawWallet.availablePaise ?? 10000)),
+          inReviewPaise: Math.max(0, Number(rawWallet.inReviewPaise ?? 0)),
+          escrowPaise: Math.max(0, Number(rawWallet.escrowPaise ?? 0)),
+          totalDepositedPaise: Math.max(0, Number(rawWallet.totalDepositedPaise ?? 0)),
+          totalWithdrawnPaise: Math.max(0, Number(rawWallet.totalWithdrawnPaise ?? 0)),
+          totalEarnedPaise: Math.max(0, Number(rawWallet.totalEarnedPaise ?? 0)),
+          updatedAt: rawWallet.updatedAt || uDoc.updatedAt || new Date().toISOString()
+        };
+
+        const fallbackSalt = cloudSalt || crypto.randomBytes(16).toString('hex');
+        const fallbackHash = cloudPassHash || '';
+
+        this.db.users[uid] = {
+          profile,
+          salt: fallbackSalt,
+          passwordHash: fallbackHash,
+          pinHash: uDoc.serverPinHash || undefined,
+          pinSalt: uDoc.serverPinSalt || undefined,
+          syncSalt: cloudVerifierSalt,
+          syncVerifierHash: cloudVerifierHash,
+          wallet
+        };
+        this.db.mobileIndex[cleanMobile] = uid;
+        this.db.referralCodeIndex[refCode] = uid;
+        mergedCount++;
+      } else {
+        // Merge newer wallet / profile fields / credentials if cloud has fresher updates
+        const cloudWalletTs = parseTime(uDoc.wallet?.updatedAt || uDoc.updatedAt);
+        const localWalletTs = parseTime(existing.wallet?.updatedAt);
+        if (uDoc.wallet && cloudWalletTs > localWalletTs) {
+          existing.wallet = {
+            ...existing.wallet,
+            ...uDoc.wallet,
+            availablePaise: Math.max(0, Number(uDoc.wallet.availablePaise ?? existing.wallet.availablePaise)),
+            inReviewPaise: Math.max(0, Number(uDoc.wallet.inReviewPaise ?? existing.wallet.inReviewPaise)),
+            escrowPaise: Math.max(0, Number(uDoc.wallet.escrowPaise ?? existing.wallet.escrowPaise)),
+            totalDepositedPaise: Math.max(0, Number(uDoc.wallet.totalDepositedPaise ?? existing.wallet.totalDepositedPaise)),
+            totalWithdrawnPaise: Math.max(0, Number(uDoc.wallet.totalWithdrawnPaise ?? existing.wallet.totalWithdrawnPaise)),
+            totalEarnedPaise: Math.max(0, Number(uDoc.wallet.totalEarnedPaise ?? existing.wallet.totalEarnedPaise)),
+            updatedAt: uDoc.wallet.updatedAt || existing.wallet.updatedAt
+          };
+          mergedCount++;
+        }
+
+        if (rawProfile && parseTime(uDoc.updatedAt) > parseTime(existing.profile.lastLoginAt)) {
+          if (rawProfile.fullName && rawProfile.fullName !== existing.profile.fullName) {
+            existing.profile.fullName = rawProfile.fullName;
+            mergedCount++;
+          }
+          if (rawProfile.accountStatus && rawProfile.accountStatus !== existing.profile.accountStatus) {
+            existing.profile.accountStatus = rawProfile.accountStatus;
+            mergedCount++;
+          }
+        }
+
+        if (Array.isArray(rawProfile?.savedWallets) && rawProfile.savedWallets.length > 0) {
+          const curWallets = Array.isArray(existing.profile.savedWallets) ? existing.profile.savedWallets : [];
+          const seenIds = new Set(curWallets.map((w) => w.id));
+          const seenIdents = new Set(curWallets.map((w) => `${w.type}:${w.accountIdentifier}`));
+          for (const cw of rawProfile.savedWallets) {
+            if (!cw?.id || seenIds.has(cw.id) || seenIdents.has(`${cw.type}:${cw.accountIdentifier}`)) continue;
+            curWallets.push(cw);
+            seenIds.add(cw.id);
+            mergedCount++;
+          }
+          existing.profile.savedWallets = curWallets;
+        }
+
+        if (cloudSalt && cloudPassHash && !existing.passwordHash) {
+          existing.salt = cloudSalt;
+          existing.passwordHash = cloudPassHash;
+          mergedCount++;
+        }
+        if (cloudVerifierSalt && cloudVerifierHash && !existing.syncVerifierHash) {
+          existing.syncSalt = cloudVerifierSalt;
+          existing.syncVerifierHash = cloudVerifierHash;
+          mergedCount++;
+        }
+      }
+
+      // Merge serverClaims (task, order milestones, daily logins)
+      const targetUid = this.db.mobileIndex[cleanMobile] || uid;
+      const claims = uDoc.serverClaims;
+      if (claims && typeof claims === 'object') {
+        if (claims.taskClaim) {
+          if (!this.db.taskClaims) this.db.taskClaims = {};
+          const existingTc = this.db.taskClaims[targetUid];
+          if (!existingTc) {
+            this.db.taskClaims[targetUid] = { ...claims.taskClaim, userId: targetUid };
+            mergedCount++;
+          } else if (claims.taskClaim.dailyClaims && typeof claims.taskClaim.dailyClaims === 'object') {
+            if (!existingTc.dailyClaims) existingTc.dailyClaims = {};
+            for (const [dayKey, dayRec] of Object.entries(claims.taskClaim.dailyClaims)) {
+              if (dayRec && !existingTc.dailyClaims[dayKey]) {
+                existingTc.dailyClaims[dayKey] = dayRec as any;
+                mergedCount++;
+              }
+            }
+          }
+        }
+        if (claims.orderMilestoneClaims && typeof claims.orderMilestoneClaims === 'object') {
+          if (!this.db.orderMilestoneClaims) this.db.orderMilestoneClaims = {};
+          if (!this.db.orderMilestoneClaims[targetUid]) this.db.orderMilestoneClaims[targetUid] = {};
+          for (const [mId, rec] of Object.entries(claims.orderMilestoneClaims)) {
+            if (rec && !this.db.orderMilestoneClaims[targetUid][mId]) {
+              this.db.orderMilestoneClaims[targetUid][mId] = { ...(rec as any), userId: targetUid };
+              mergedCount++;
+            }
+          }
+        }
+        if (claims.dailyLoginClaims && typeof claims.dailyLoginClaims === 'object') {
+          if (!this.db.dailyLoginClaims) this.db.dailyLoginClaims = {};
+          if (!this.db.dailyLoginClaims[targetUid]) this.db.dailyLoginClaims[targetUid] = {};
+          for (const [dateKey, rec] of Object.entries(claims.dailyLoginClaims)) {
+            if (rec && !this.db.dailyLoginClaims[targetUid][dateKey]) {
+              this.db.dailyLoginClaims[targetUid][dateKey] = { ...(rec as any), userId: targetUid };
+              mergedCount++;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Merge Buy Orders
+    const orderIdxById = new Map<string, number>();
+    (this.db.orders || []).forEach((o, i) => orderIdxById.set(o.id, i));
+    for (const co of bundle.orders || []) {
+      if (!co?.id) continue;
+      const existingIdx = orderIdxById.get(co.id);
+      if (existingIdx === undefined) {
+        this.db.orders.push(co as BuyOrder);
+        orderIdxById.set(co.id, this.db.orders.length - 1);
+        mergedCount++;
+      } else {
+        const localOrder = this.db.orders[existingIdx];
+        if (parseTime(co.updatedAt) > parseTime(localOrder.updatedAt)) {
+          this.db.orders[existingIdx] = {
+            ...localOrder,
+            ...co,
+            // Preserve local base64 screenshot if cloud stored placeholder
+            paymentProofUrl:
+              co.paymentProofUrl === '[stored_on_server]'
+                ? localOrder.paymentProofUrl
+                : co.paymentProofUrl ?? localOrder.paymentProofUrl
+          } as BuyOrder;
+          mergedCount++;
+        }
+      }
+    }
+
+    // 3. Merge Withdrawals
+    const wdIdxById = new Map<string, number>();
+    (this.db.withdrawals || []).forEach((w, i) => wdIdxById.set(w.id, i));
+    for (const cw of bundle.withdrawals || []) {
+      if (!cw?.id) continue;
+      const existingIdx = wdIdxById.get(cw.id);
+      if (existingIdx === undefined) {
+        this.db.withdrawals.push(cw as SellWithdrawRequest);
+        wdIdxById.set(cw.id, this.db.withdrawals.length - 1);
+        mergedCount++;
+      } else {
+        const localWd = this.db.withdrawals[existingIdx];
+        if (parseTime(cw.updatedAt) > parseTime(localWd.updatedAt)) {
+          this.db.withdrawals[existingIdx] = { ...localWd, ...cw } as SellWithdrawRequest;
+          mergedCount++;
+        }
+      }
+    }
+
+    // 4. Merge Ledger Entries
+    const ledgerIds = new Set((this.db.ledger || []).map((l) => l.id));
+    for (const cl of bundle.ledger || []) {
+      if (!cl?.id || ledgerIds.has(cl.id)) continue;
+      this.db.ledger.push(cl as LedgerEntry);
+      ledgerIds.add(cl.id);
+      mergedCount++;
+    }
+
+    // 5. Merge Referrals
+    const refIds = new Set((this.db.referrals || []).map((r) => r.id));
+    for (const cr of bundle.referrals || []) {
+      if (!cr?.id || refIds.has(cr.id)) continue;
+      this.db.referrals.push(cr as ReferralRewardRecord);
+      refIds.add(cr.id);
+      mergedCount++;
+    }
+
+    // 6. Merge Notifications
+    const notifIds = new Set((this.db.notifications || []).map((n) => n.id));
+    for (const cn of bundle.notifications || []) {
+      if (!cn?.id || notifIds.has(cn.id)) continue;
+      this.db.notifications.push(cn as NotificationRecord);
+      notifIds.add(cn.id);
+      mergedCount++;
+    }
+
+    // 7. Merge Audit Logs
+    const logIds = new Set((this.db.auditLogs || []).map((l) => l.id));
+    for (const log of bundle.auditLogs || []) {
+      if (!log?.id || logIds.has(log.id)) continue;
+      this.db.auditLogs.push(log as AdminAuditLog);
+      logIds.add(log.id);
+      mergedCount++;
+    }
+
+    // Sort collections newest-first when hydrated
+    if (mergedCount > 0) {
+      this.db.orders.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
+      this.db.withdrawals.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
+      this.db.ledger.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
+      this.db.referrals.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
+    }
+
+    return mergedCount;
   }
 
   private migrateLegacyRushPayDb(): void {
@@ -536,7 +895,7 @@ export class FinancialStore {
     };
   }
 
-  private save(): void {
+  private save(skipCloudSync = false): void {
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -549,6 +908,9 @@ export class FinancialStore {
       fs.writeFileSync(DB_BACKUP_FILE, serialized, 'utf-8');
     } catch (err) {
       console.error('Failed to save rushpay db:', err);
+    }
+    if (!skipCloudSync) {
+      serverFirestoreSync.scheduleSync(this.db);
     }
   }
 
@@ -1014,13 +1376,41 @@ export class FinancialStore {
 
     if (!this.db.taskClaims) this.db.taskClaims = {};
     for (const tc of Array.isArray(backup.taskClaims) ? backup.taskClaims : []) {
-      if (tc?.isClaimed && !this.db.taskClaims[userId]) {
+      const claimedDayItems = Array.isArray(tc?.days) ? tc.days.filter((d: any) => d?.claimed) : [];
+      if (claimedDayItems.length > 0) {
+        if (!this.db.taskClaims[userId]) {
+          this.db.taskClaims[userId] = {
+            taskId: tc.taskId || 'seven_day_10orders_streak',
+            userId,
+            rewardPaise: 0,
+            claimedAt: tc.claimedAt || tc.updatedAt || new Date().toISOString(),
+            streakDates: [],
+            dailyClaims: {}
+          };
+        }
+        if (!this.db.taskClaims[userId].dailyClaims) {
+          this.db.taskClaims[userId].dailyClaims = {};
+        }
+        for (const d of claimedDayItems) {
+          const dayKey = String(d.day);
+          if (!this.db.taskClaims[userId].dailyClaims![dayKey]) {
+            this.db.taskClaims[userId].dailyClaims![dayKey] = {
+              day: Number(d.day),
+              date: d.date || '',
+              rewardPaise: (d.rewardInr || 100) * 100,
+              claimedAt: d.claimedAt || tc.updatedAt || new Date().toISOString()
+            };
+            mergedCount++;
+          }
+        }
+      } else if (tc?.isClaimed && !this.db.taskClaims[userId]) {
         this.db.taskClaims[userId] = {
           taskId: tc.taskId || 'seven_day_10orders_streak',
           userId,
           rewardPaise: (tc.rewardInr || 700) * 100,
           claimedAt: tc.claimedAt || tc.updatedAt || new Date().toISOString(),
-          streakDates: Array.isArray(tc.days) ? tc.days.map((d: any) => d.date).filter(Boolean) : []
+          streakDates: Array.isArray(tc.days) ? tc.days.map((d: any) => d.date).filter(Boolean) : [],
+          isFullLumpSum: true
         };
         mergedCount++;
       }
@@ -1072,12 +1462,14 @@ export class FinancialStore {
     fullName?: string;
     referralCode?: string;
     firestoreBackup?: any;
+    mode?: 'login' | 'register' | 'auto';
   }): {
     user: UserProfile;
     token: string;
     isNewUser: boolean;
     syncVerifier: { verifierSalt: string; verifierHash: string };
   } {
+    const authMode = params.mode || 'auto';
     const cleanMobile = params.mobile.trim().replace(/\D/g, '');
     if (!cleanMobile || cleanMobile.length < 10) {
       throw new Error('Please enter a valid 10-digit mobile number');
@@ -1088,16 +1480,31 @@ export class FinancialStore {
 
     const userId = this.db.mobileIndex[cleanMobile];
 
-    // Case 1: Phone number already exists -> verify password and log in
+    // Case 1: Phone number already exists -> reject on register, verify password and log in on login/auto
     if (userId && this.db.users[userId]) {
+      if (authMode === 'register') {
+        throw new Error('An account with this mobile number already exists. Please Login.');
+      }
       const stored = this.db.users[userId];
       if (stored.profile.accountStatus === 'locked' || stored.profile.accountStatus === 'suspended') {
         throw new Error('Account access restricted. Please contact support.');
       }
 
-      const testHash = hashSecret(params.password, stored.salt);
-      if (testHash !== stored.passwordHash) {
+      const hasServerHash = Boolean(stored.passwordHash && stored.salt);
+      const matchesServerHash = hasServerHash && hashSecret(params.password, stored.salt) === stored.passwordHash;
+      const matchesSyncVerifier =
+        !matchesServerHash &&
+        Boolean(stored.syncSalt && stored.syncVerifierHash) &&
+        verifySyncVerifier(params.password, stored.syncSalt!, stored.syncVerifierHash!);
+
+      if (!matchesServerHash && !matchesSyncVerifier) {
         throw new Error('Incorrect password for this registered mobile number');
+      }
+
+      if (!hasServerHash && matchesSyncVerifier) {
+        const freshSalt = crypto.randomBytes(16).toString('hex');
+        stored.salt = freshSalt;
+        stored.passwordHash = hashSecret(params.password, freshSalt);
       }
 
       const verifier = computeSyncVerifier(params.password, stored.syncSalt);
@@ -1112,6 +1519,9 @@ export class FinancialStore {
     // Case 1.5: Restore existing user from Cloud Firestore backup if server disk didn't have them yet
     const backupUser = params.firestoreBackup?.user;
     if (backupUser && (backupUser.id || backupUser.profile?.id)) {
+      if (authMode === 'register') {
+        throw new Error('An account with this mobile number already exists. Please Login.');
+      }
       const fsSalt = backupUser.verifierSalt || params.firestoreBackup?.credential?.verifierSalt;
       const fsHash = backupUser.verifierHash || params.firestoreBackup?.credential?.verifierHash;
       if (fsSalt && fsHash) {
@@ -1177,7 +1587,12 @@ export class FinancialStore {
       return { user: this.db.users[restoredId].profile, token, isNewUser: false, syncVerifier: verifier };
     }
 
-    // Case 2: Phone number is new -> automatically create account and securely hash password
+    // Case 2: Phone number is new
+    if (authMode === 'login') {
+      throw new Error('No account found with this mobile number. Please Register first.');
+    }
+
+    // Create new account and securely hash password
     const newUserId = `usr_${crypto.randomBytes(8).toString('hex')}`;
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashSecret(params.password, salt);
@@ -1458,6 +1873,136 @@ export class FinancialStore {
     return true;
   }
 
+  // --- USER PROFILE USERNAME PERMANENT PERSISTENCE ---
+  public updateUserProfile(
+    userId: string,
+    params: {
+      fullName: string;
+    }
+  ): UserProfile {
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User not found');
+
+    const cleanedName = String(params.fullName || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cleanedName.length < 2) {
+      throw new Error('Username must be at least 2 characters long.');
+    }
+    if (cleanedName.length > 50) {
+      throw new Error('Username must be 50 characters or fewer.');
+    }
+
+    user.profile.fullName = cleanedName;
+
+    // Keep userName fresh on orders/withdrawals/tickets for consistency
+    for (const o of this.db.orders || []) {
+      if (o.userId === userId) o.userName = cleanedName;
+    }
+    for (const w of this.db.withdrawals || []) {
+      if (w.userId === userId) w.userName = cleanedName;
+    }
+
+    this.save();
+    return user.profile;
+  }
+
+  // --- ONE-TIME REFERRAL CODE APPLICATION (MY TEAM) ---
+  public applyReferralCode(
+    userId: string,
+    referralCode: string
+  ): {
+    profile: UserProfile;
+    referrerName: string;
+    referrerCode: string;
+    rewardPaise: number;
+  } {
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User account not found.');
+
+    // Enforce strict one-time referral usage per account
+    const existingRefRecord = (this.db.referrals || []).find(
+      (r) => r.referredUserId === userId
+    );
+    if (user.profile.referredBy || existingRefRecord) {
+      if (!user.profile.referredBy && existingRefRecord?.referrerUserId) {
+        user.profile.referredBy = existingRefRecord.referrerUserId;
+        this.save();
+      }
+      throw new Error('You have already used a referral code. Each user can only apply one referral code.');
+    }
+
+    const cleanCode = String(referralCode || '').trim().toUpperCase();
+    if (!cleanCode) {
+      throw new Error('Please enter a referral code.');
+    }
+
+    let referrerId: string | undefined = this.db.referralCodeIndex[cleanCode];
+    if (!referrerId || !this.db.users[referrerId]) {
+      const matched = Object.values(this.db.users).find(
+        (u) => String(u.profile.referralCode || '').trim().toUpperCase() === cleanCode
+      );
+      if (matched) {
+        referrerId = matched.profile.id;
+        this.db.referralCodeIndex[cleanCode] = referrerId;
+      }
+    }
+
+    if (!referrerId || !this.db.users[referrerId]) {
+      throw new Error('Invalid referral code. Please check the code and try again.');
+    }
+
+    if (referrerId === userId) {
+      throw new Error('You cannot use your own referral code.');
+    }
+
+    const refUser = this.db.users[referrerId];
+    const nowIso = new Date().toISOString();
+    const rewardPaise = this.db.config.referralRewardPaise || 10000;
+
+    // Bind referrer permanently (cannot be changed or re-applied)
+    user.profile.referredBy = referrerId;
+
+    this.db.referrals.push({
+      id: `ref_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      referrerUserId: referrerId,
+      referredUserId: userId,
+      referredUserMobile: user.profile.mobile,
+      rewardPaise,
+      status: 'credited',
+      triggerEvent: 'MANUAL_REFERRAL_CODE',
+      createdAt: nowIso
+    });
+
+    // Credit referrer wallet & ledger atomically
+    const balBefore = refUser.wallet.availablePaise;
+    refUser.wallet.availablePaise += rewardPaise;
+    refUser.wallet.totalEarnedPaise += rewardPaise;
+    refUser.wallet.updatedAt = nowIso;
+
+    this.db.ledger.push({
+      id: `led_ref_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      userId: referrerId,
+      entryType: 'REFERRAL_REWARD',
+      amountPaise: rewardPaise,
+      balanceBeforePaise: balBefore,
+      balanceAfterPaise: refUser.wallet.availablePaise,
+      description: `Referral reward from ${user.profile.fullName || 'invitee'} (${(user.profile.mobile || '').slice(-4)})`,
+      referenceId: `REF-${userId}`,
+      createdAt: nowIso
+    });
+
+    this.save();
+
+    return {
+      profile: user.profile,
+      referrerName: refUser.profile.fullName || 'Team Member',
+      referrerCode: refUser.profile.referralCode,
+      rewardPaise
+    };
+  }
+
   // --- SETTLEMENT WALLET / UPI ID / MULTI-WALLET PERMANENT PERSISTENCE ---
   public updateUserSettlementWallet(
     userId: string,
@@ -1553,9 +2098,9 @@ export class FinancialStore {
       throw new Error(`Order amount must be between ₹${rates.minBuyInr.toLocaleString('en-IN')} and ₹${rates.maxBuyInr.toLocaleString('en-IN')}`);
     }
 
-    // Full credited balance with 6% commission + ₹2 additional commission for L1-L3
+    // Full credited balance with 9% commission + ₹2 additional commission for L1-L3
     const feePaise = 0; // Zero deduction for users
-    const baseCommissionPaise = Math.round(params.inrAmountPaise * 0.06);
+    const baseCommissionPaise = Math.round(params.inrAmountPaise * 0.09);
     const isAdditionalEligible = params.planLevel && ['L1', 'L2', 'L3'].includes(params.planLevel.toUpperCase());
     const additionalCommissionPaise = isAdditionalEligible ? 200 : 0;
     const netAmountPaise = params.inrAmountPaise + baseCommissionPaise + additionalCommissionPaise;
@@ -1636,10 +2181,33 @@ export class FinancialStore {
     return this.db.orders;
   }
 
-  public submitOrderUtr(orderId: string, utr: string, paymentProofUrl?: string): BuyOrder {
+  public attachGatewayPayinDetails(
+    orderId: string,
+    details: {
+      gatewayOrderId?: string;
+      cashierUrl?: string;
+      upiIntentUrl?: string;
+      upiApps?: { phonepe?: string; gpay?: string; paytm?: string; bhim?: string; generic?: string };
+      gatewayProvider?: string;
+    }
+  ): BuyOrder | undefined {
+    const order = this.db.orders.find((o) => o.id === orderId);
+    if (!order) return undefined;
+    if (details.gatewayOrderId) order.gatewayOrderId = details.gatewayOrderId;
+    if (details.cashierUrl) order.cashierUrl = details.cashierUrl;
+    if (details.upiIntentUrl) order.upiIntentUrl = details.upiIntentUrl;
+    if (details.upiApps) order.upiApps = details.upiApps;
+    if (details.gatewayProvider) order.gatewayProvider = details.gatewayProvider;
+    order.updatedAt = new Date().toISOString();
+    this.save();
+    return order;
+  }
+
+  public submitOrderUtr(orderId: string, utr: string, paymentProofUrl?: string, userId?: string): BuyOrder {
     this.expireTimedOutBuyOrders();
     const order = this.db.orders.find((o) => o.id === orderId);
     if (!order) throw new Error('Order not found');
+    if (userId && order.userId !== userId) throw new Error('Unauthorized order access');
     if (order.status === 'approved') return order; // already approved
     if (order.status === 'failed' || order.status === 'rejected' || order.status === 'cancelled') {
       throw new Error(order.rejectedReason || 'Order failed: 5-minute UTR window expired. Please create a new Receive order.');
@@ -1660,7 +2228,7 @@ export class FinancialStore {
       category: 'buy_rp',
       targetId: order.id,
       targetName: user ? user.profile.fullName : order.userName,
-      details: `UTR: ${utr} | Amount: ₹${(order.inrAmountPaise / 100).toFixed(2)} | Sent for admin approval (funds will credit upon approval)`
+      details: `UTR: ${utr} | Amount: ₹${(order.inrAmountPaise / 100).toFixed(2)} | Sent for verification`
     });
 
     this.save();
@@ -1675,10 +2243,16 @@ export class FinancialStore {
     const user = this.db.users[order.userId];
     if (!user) throw new Error('User account not found');
 
+    const nowIso = new Date().toISOString();
     order.status = 'approved';
-    order.paymentReference = paymentRef;
-    order.gatewayPaymentId = gatewayPaymentId;
-    order.updatedAt = new Date().toISOString();
+    order.approvedAt = nowIso;
+    order.adminReviewer = order.gatewayProvider || 'SunPay Gateway';
+    order.utrNumber = paymentRef || order.utrNumber;
+    order.paymentReference = paymentRef || order.paymentReference;
+    if (gatewayPaymentId) {
+      order.gatewayPaymentId = gatewayPaymentId;
+    }
+    order.updatedAt = nowIso;
 
     // Atomic Balance Credit & Order Commission Earnings
     const balBefore = user.wallet.availablePaise;
@@ -1687,19 +2261,31 @@ export class FinancialStore {
     user.wallet.availablePaise += creditPaise;
     user.wallet.totalDepositedPaise += order.inrAmountPaise;
     user.wallet.totalEarnedPaise += commissionPaise;
-    user.wallet.updatedAt = new Date().toISOString();
+    user.wallet.updatedAt = nowIso;
+
+    const units = order.unitsEstimated || order.payUnits || Number((creditPaise / 100).toFixed(2));
 
     this.db.ledger.unshift({
-      id: `led_${Date.now()}`,
+      id: `led_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       userId: user.profile.id,
       relatedOrderId: order.id,
       entryType: 'BUY_CREDIT',
-      amountPaise: order.netAmountPaise,
+      type: 'deposit',
+      amountPaise: creditPaise,
       balanceBeforePaise: balBefore,
       balanceAfterPaise: user.wallet.availablePaise,
-      description: `Order ${order.id} verified credit (${paymentRef || 'Gateway Settlement'})`,
+      description: `Buy RP Order ${order.id} verified via Gateway. Credited ${units} RP (₹${(creditPaise / 100).toFixed(2)})`,
       referenceId: paymentRef || order.id,
-      createdAt: new Date().toISOString()
+      createdAt: nowIso
+    });
+
+    this.addAuditLog({
+      adminName: order.gatewayProvider || 'SunPay Gateway',
+      action: `Auto-Verified Buy RP Order ${order.id}`,
+      category: 'buy_rp',
+      targetId: order.id,
+      targetName: user.profile.fullName,
+      details: `Credited ${units} RP (₹${(creditPaise / 100).toFixed(2)}, +₹${(commissionPaise / 100).toFixed(2)} commission) | UTR: ${order.utrNumber || 'N/A'}`
     });
 
     this.save();
@@ -2082,7 +2668,7 @@ export class FinancialStore {
     return req;
   }
 
-  // --- 7-DAY CONSECUTIVE 10 ORDERS/DAY TASK REWARD SYSTEM (₹100/DAY = ₹700 TOTAL) ---
+  // --- 7-DAY DAILY 10 ORDERS TASK REWARD SYSTEM (₹100/DAY CLAIMABLE PER DAY = ₹700 TOTAL) ---
   public getUserTaskProgress(userId: string): TaskProgressStatus {
     const REQUIRED_ORDERS_PER_DAY = 10;
     const REQUIRED_DAYS = 7;
@@ -2111,11 +2697,50 @@ export class FinancialStore {
 
     const qualifiedSet = new Set(qualifiedDates);
     const claimRecord = this.db.taskClaims?.[userId];
-    const ledgerClaim = (this.db.ledger || []).find(
+    const userTaskLedger = (this.db.ledger || []).filter(
       (l) => l.userId === userId && l.entryType === 'TASK_REWARD'
     );
-    const isClaimed = Boolean(claimRecord || ledgerClaim);
-    const claimedAt = claimRecord?.claimedAt || ledgerClaim?.createdAt;
+
+    // Detect legacy full 7-day lump-sum claim (₹700 paid all at once)
+    const legacyLedgerClaim = userTaskLedger.find(
+      (l) =>
+        (l.referenceId && l.referenceId.startsWith('TASK-7DAY-')) ||
+        (!l.referenceId?.startsWith('TASK-DAY') && (l.amountPaise || 0) >= REWARD_PAISE)
+    );
+    const hasLegacyFullClaim = Boolean(
+      legacyLedgerClaim ||
+        (claimRecord &&
+          (!claimRecord.dailyClaims || Object.keys(claimRecord.dailyClaims).length === 0) &&
+          (claimRecord.isFullLumpSum || (claimRecord.rewardPaise || 0) >= REWARD_PAISE))
+    );
+
+    // Collect per-day claims from taskClaims.dailyClaims and ledger TASK-DAY{n}-* entries
+    const claimedDayMap = new Map<number, { date: string; rewardPaise: number; claimedAt: string }>();
+    if (claimRecord?.dailyClaims && typeof claimRecord.dailyClaims === 'object') {
+      for (const [k, rec] of Object.entries(claimRecord.dailyClaims)) {
+        const dayNum = Number(rec?.day || k);
+        if (Number.isInteger(dayNum) && dayNum >= 1 && dayNum <= REQUIRED_DAYS) {
+          claimedDayMap.set(dayNum, {
+            date: rec.date || '',
+            rewardPaise: rec.rewardPaise || DAILY_REWARD_INR * 100,
+            claimedAt: rec.claimedAt || claimRecord.claimedAt || ''
+          });
+        }
+      }
+    }
+    for (const l of userTaskLedger) {
+      const m = l.referenceId?.match(/^TASK-DAY([1-7])-(.+)$/);
+      if (m) {
+        const dayNum = Number(m[1]);
+        if (!claimedDayMap.has(dayNum)) {
+          claimedDayMap.set(dayNum, {
+            date: m[2] || '',
+            rewardPaise: l.amountPaise || DAILY_REWARD_INR * 100,
+            claimedAt: l.createdAt
+          });
+        }
+      }
+    }
 
     // Detect if user achieved any 7 consecutive days in history
     let completed7Dates: string[] = [];
@@ -2150,38 +2775,83 @@ export class FinancialStore {
     }
     const activeDates = activeDatesDesc.reverse();
 
-    const chosenDates =
-      isClaimed && claimRecord?.streakDates?.length === REQUIRED_DAYS
+    const baseDates =
+      hasLegacyFullClaim && claimRecord?.streakDates?.length === REQUIRED_DAYS
         ? claimRecord.streakDates
         : completed7Dates.length === REQUIRED_DAYS
         ? completed7Dates
         : activeDates;
 
+    // Assign already-claimed dates to their exact day slots, and distribute remaining qualified dates
+    // into unclaimed slots without ever assigning the same qualified date twice
+    const claimedDatesSet = new Set<string>();
+    claimedDayMap.forEach((entry) => {
+      if (entry.date) claimedDatesSet.add(entry.date);
+    });
+    const unclaimedQualifiedDates = (
+      baseDates.length > 0 ? baseDates : qualifiedDates
+    ).filter((d) => !claimedDatesSet.has(d));
+
+    const assignedDates: Array<string | undefined> = Array(REQUIRED_DAYS).fill(undefined);
+    for (let i = 0; i < REQUIRED_DAYS; i++) {
+      const dayNum = i + 1;
+      const claimedEntry = claimedDayMap.get(dayNum);
+      if (claimedEntry?.date) {
+        assignedDates[i] = claimedEntry.date;
+      } else if (hasLegacyFullClaim && baseDates[i]) {
+        assignedDates[i] = baseDates[i];
+      }
+    }
+    let uqIdx = 0;
+    for (let i = 0; i < REQUIRED_DAYS; i++) {
+      const dayNum = i + 1;
+      if (!assignedDates[i] && !claimedDayMap.has(dayNum) && uqIdx < unclaimedQualifiedDates.length) {
+        assignedDates[i] = unclaimedQualifiedDates[uqIdx++];
+      }
+    }
+
     const todayOrdersCompleted = dailyOrdersMap.get(todayIst) || 0;
     const todayRpPurchased = dailyRpMap.get(todayIst) || 0;
+    const todayAlreadyAssigned = assignedDates.includes(todayIst) || claimedDatesSet.has(todayIst);
+    const firstEmptyIdx = assignedDates.findIndex((d, idx) => !d && !claimedDayMap.has(idx + 1) && !hasLegacyFullClaim);
 
     const days: DailyTaskDayProgress[] = [];
     for (let i = 0; i < REQUIRED_DAYS; i++) {
-      const dateStr = chosenDates[i];
-      const isCurrentInProgressDay = !dateStr && i === chosenDates.length && !isClaimed && todayOrdersCompleted > 0;
+      const dayNum = i + 1;
+      const claimedEntry = claimedDayMap.get(dayNum);
+      const dayClaimed = hasLegacyFullClaim || Boolean(claimedEntry);
+      const dateStr = assignedDates[i];
+      const completed = dayClaimed || Boolean(dateStr);
+      const isCurrentInProgressDay =
+        !completed && !todayAlreadyAssigned && i === firstEmptyIdx && todayOrdersCompleted > 0;
+      const ordersOnDate = dateStr ? dailyOrdersMap.get(dateStr) || 0 : 0;
+      const ordersCompleted = completed
+        ? Math.max(ordersOnDate, REQUIRED_ORDERS_PER_DAY)
+        : isCurrentInProgressDay
+        ? todayOrdersCompleted
+        : 0;
+      const rpPurchased = dateStr
+        ? dailyRpMap.get(dateStr) || 0
+        : isCurrentInProgressDay
+        ? todayRpPurchased
+        : 0;
+
       days.push({
-        day: i + 1,
-        completed: Boolean(dateStr),
+        day: dayNum,
+        completed,
         date: dateStr,
-        ordersCompleted: dateStr
-          ? dailyOrdersMap.get(dateStr) || 0
-          : isCurrentInProgressDay
-          ? todayOrdersCompleted
-          : 0,
-        rpPurchased: dateStr
-          ? dailyRpMap.get(dateStr) || 0
-          : isCurrentInProgressDay
-          ? todayRpPurchased
-          : 0
+        ordersCompleted,
+        rpPurchased,
+        claimed: dayClaimed,
+        claimedAt: claimedEntry?.claimedAt || (hasLegacyFullClaim ? claimRecord?.claimedAt || legacyLedgerClaim?.createdAt : undefined),
+        canClaim: Boolean(completed && !dayClaimed),
+        rewardInr: DAILY_REWARD_INR
       });
     }
 
-    const completedDays = isClaimed ? REQUIRED_DAYS : Math.min(REQUIRED_DAYS, chosenDates.length);
+    const allDaysClaimed = hasLegacyFullClaim || days.every((d) => Boolean(d.claimed));
+    const completedDays = days.filter((d) => d.completed).length;
+    const claimedAt = claimRecord?.claimedAt || legacyLedgerClaim?.createdAt;
 
     return {
       taskId: TASK_ID,
@@ -2195,12 +2865,125 @@ export class FinancialStore {
       completedDays,
       consecutiveStreak: completedDays,
       isCompleted: completedDays >= REQUIRED_DAYS,
-      isClaimed,
+      isClaimed: allDaysClaimed,
       claimedAt,
       todayCompleted: todayOrdersCompleted >= REQUIRED_ORDERS_PER_DAY,
       todayOrdersCompleted,
       todayRpPurchased,
       days
+    };
+  }
+
+  public claimDailyTaskReward(
+    userId: string,
+    day: number
+  ): {
+    success: boolean;
+    day: number;
+    rewardPaise: number;
+    newBalancePaise: number;
+    taskProgress: TaskProgressStatus;
+  } {
+    if (!Number.isInteger(day) || day < 1 || day > 7) {
+      throw new Error('Invalid task day. Select Day 1 to Day 7.');
+    }
+
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User not found');
+
+    if (!this.db.taskClaims) this.db.taskClaims = {};
+
+    const progress = this.getUserTaskProgress(userId);
+    const targetDay = progress.days.find((d) => d.day === day);
+    if (!targetDay) {
+      throw new Error(`Task Day ${day} not found.`);
+    }
+
+    if (targetDay.claimed || progress.isClaimed) {
+      throw new Error(`Day ${day} Reward (₹100) has already been claimed.`);
+    }
+
+    if (!targetDay.completed || !targetDay.canClaim) {
+      throw new Error(
+        `Complete 10 verified Buy RP orders for Day ${day} (${targetDay.ordersCompleted}/10 completed) before claiming ₹100.`
+      );
+    }
+
+    const existingRecord = this.db.taskClaims[userId];
+    const existingDailyClaims = existingRecord?.dailyClaims || {};
+    const claimDate = targetDay.date || toIstDateKey(new Date());
+
+    // Guard against claiming the same qualified date twice across different days
+    const dateAlreadyClaimed = Object.values(existingDailyClaims).some(
+      (entry) => entry?.date && entry.date === claimDate
+    );
+    if (dateAlreadyClaimed) {
+      throw new Error(`Task reward for ${claimDate} has already been claimed.`);
+    }
+
+    const rewardPaise = 10000; // ₹100.00 per completed day
+    const nowIso = new Date().toISOString();
+    const balBefore = user.wallet.availablePaise;
+    user.wallet.availablePaise += rewardPaise;
+    user.wallet.updatedAt = nowIso;
+
+    const updatedDailyClaims = {
+      ...existingDailyClaims,
+      [String(day)]: {
+        day,
+        date: claimDate,
+        rewardPaise,
+        claimedAt: nowIso
+      }
+    };
+
+    const totalClaimedPaise = Object.values(updatedDailyClaims).reduce(
+      (sum, entry) => sum + (entry.rewardPaise || 10000),
+      0
+    );
+    const claimedDates = Object.values(updatedDailyClaims)
+      .map((entry) => entry.date)
+      .filter(Boolean);
+
+    this.db.taskClaims[userId] = {
+      taskId: progress.taskId,
+      userId,
+      rewardPaise: totalClaimedPaise,
+      claimedAt: nowIso,
+      streakDates: claimedDates,
+      isFullLumpSum: false,
+      dailyClaims: updatedDailyClaims
+    };
+
+    this.db.ledger.unshift({
+      id: `led_task_d${day}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: user.profile.id,
+      entryType: 'TASK_REWARD',
+      amountPaise: rewardPaise,
+      balanceBeforePaise: balBefore,
+      balanceAfterPaise: user.wallet.availablePaise,
+      description: `Day ${day} Task Reward — 10 Buy RP Orders Completed (₹100)`,
+      referenceId: `TASK-DAY${day}-${claimDate}`,
+      createdAt: nowIso
+    });
+
+    this.addAuditLog({
+      adminName: 'System Task Engine',
+      action: `Day ${day} Task Reward ₹100 claimed by ${user.profile.fullName}`,
+      category: 'wallets',
+      targetId: userId,
+      targetName: user.profile.fullName,
+      details: `Validated Day ${day} (${claimDate}) with >=10 verified Buy RP orders. Credited ₹100.00 to available wallet.`
+    });
+
+    this.save();
+
+    return {
+      success: true,
+      day,
+      rewardPaise,
+      newBalancePaise: user.wallet.availablePaise,
+      taskProgress: this.getUserTaskProgress(userId)
     };
   }
 
@@ -2215,33 +2998,48 @@ export class FinancialStore {
 
     if (!this.db.taskClaims) this.db.taskClaims = {};
 
-    const alreadyClaimed =
-      Boolean(this.db.taskClaims[userId]) ||
-      (this.db.ledger || []).some((l) => l.userId === userId && l.entryType === 'TASK_REWARD');
-
-    if (alreadyClaimed) {
+    const progress = this.getUserTaskProgress(userId);
+    if (progress.isClaimed) {
       throw new Error('7-Day Task Reward (₹700) has already been claimed.');
     }
 
-    const progress = this.getUserTaskProgress(userId);
-    if (!progress.isCompleted || progress.completedDays < 7) {
+    const claimableDays = progress.days.filter((d) => d.canClaim);
+    if (!progress.isCompleted || progress.completedDays < 7 || claimableDays.length === 0) {
       throw new Error(
-        `Complete all 7 consecutive days (${progress.completedDays}/7 completed, min 10 completed Buy RP orders per day) before claiming ₹700.`
+        `Complete all 7 days (${progress.completedDays}/7 completed, min 10 completed Buy RP orders per day) or claim each completed day individually.`
       );
     }
 
-    const rewardPaise = 70000; // ₹700.00 (₹100/day x 7 days)
+    const rewardPaise = claimableDays.length * 10000;
     const nowIso = new Date().toISOString();
     const balBefore = user.wallet.availablePaise;
     user.wallet.availablePaise += rewardPaise;
     user.wallet.updatedAt = nowIso;
 
+    const existingDailyClaims = this.db.taskClaims[userId]?.dailyClaims || {};
+    const updatedDailyClaims = { ...existingDailyClaims };
+    for (const d of claimableDays) {
+      updatedDailyClaims[String(d.day)] = {
+        day: d.day,
+        date: d.date || toIstDateKey(new Date()),
+        rewardPaise: 10000,
+        claimedAt: nowIso
+      };
+    }
+
+    const totalClaimedPaise = Object.values(updatedDailyClaims).reduce(
+      (sum, entry) => sum + (entry.rewardPaise || 10000),
+      0
+    );
+
     this.db.taskClaims[userId] = {
       taskId: progress.taskId,
       userId,
-      rewardPaise,
+      rewardPaise: totalClaimedPaise,
       claimedAt: nowIso,
-      streakDates: progress.days.map((d) => d.date || '').filter(Boolean)
+      streakDates: progress.days.map((d) => d.date || '').filter(Boolean),
+      isFullLumpSum: claimableDays.length === 7,
+      dailyClaims: updatedDailyClaims
     };
 
     this.db.ledger.unshift({
@@ -2251,18 +3049,18 @@ export class FinancialStore {
       amountPaise: rewardPaise,
       balanceBeforePaise: balBefore,
       balanceAfterPaise: user.wallet.availablePaise,
-      description: '7-Day Daily 10 Buy RP Orders Task Reward (₹700 — ₹100/day)',
+      description: `7-Day Daily 10 Buy RP Orders Task Reward (₹${Math.round(rewardPaise / 100)} — ₹100/day)`,
       referenceId: `TASK-7DAY-${Date.now().toString().slice(-6)}`,
       createdAt: nowIso
     });
 
     this.addAuditLog({
       adminName: 'System Task Engine',
-      action: `7-Day Task Reward ₹700 claimed by ${user.profile.fullName}`,
+      action: `7-Day Task Reward ₹${Math.round(rewardPaise / 100)} claimed by ${user.profile.fullName}`,
       category: 'wallets',
       targetId: userId,
       targetName: user.profile.fullName,
-      details: `Validated 7 consecutive days of >=10 completed Buy RP orders/day (₹100/day). Credited ₹700.00 to available wallet.`
+      details: `Validated ${claimableDays.length} unclaimed completed days of >=10 Buy RP orders/day (₹100/day). Credited ₹${(rewardPaise / 100).toFixed(2)} to available wallet.`
     });
 
     this.save();
@@ -2810,9 +3608,55 @@ export class FinancialStore {
       }))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
+    const todayIstKey = toIstDateKey(new Date());
+
+    let dailyDepositedPaise = 0;
+    let dailyWithdrawnPaise = 0;
+    let dailyEarnedPaise = 0;
+
+    for (const o of recentOrders) {
+      if (o.status === 'approved' && toIstDateKey(o.updatedAt || o.createdAt) === todayIstKey) {
+        const principal = Math.max(0, Number(o.inrAmountPaise) || 0);
+        const credited = Math.max(principal, Number(o.netAmountPaise) || principal);
+        dailyDepositedPaise += principal;
+        dailyEarnedPaise += Math.max(0, credited - principal);
+      }
+    }
+
+    for (const w of recentWithdrawals) {
+      if (w.status === 'completed' && toIstDateKey(w.updatedAt || w.createdAt) === todayIstKey) {
+        dailyWithdrawnPaise += Math.max(0, Number(w.netAmountPaise) || 0);
+      }
+    }
+
+    const dailyEarningEntryTypes = new Set([
+      'REFERRAL_REWARD',
+      'FIRST_DEPOSIT_REWARD',
+      'TASK_REWARD',
+      'ORDER_MILESTONE_REWARD',
+      'DAILY_LOGIN_REWARD'
+    ]);
+
+    for (const l of recentLedger) {
+      if (toIstDateKey(l.createdAt) !== todayIstKey) continue;
+      if (l.entryType === 'ADMIN_ADJUSTMENT' && (l.amountPaise || 0) > 0) {
+        dailyDepositedPaise += l.amountPaise;
+      } else if (dailyEarningEntryTypes.has(l.entryType) && (l.amountPaise || 0) > 0) {
+        dailyEarnedPaise += l.amountPaise;
+      }
+    }
+
+    const walletWithDailyStats: WalletBalances = {
+      ...user.wallet,
+      dailyStatsDateKey: todayIstKey,
+      dailyDepositedPaise,
+      dailyWithdrawnPaise,
+      dailyEarnedPaise
+    };
+
     return {
       profile: user.profile,
-      wallet: user.wallet,
+      wallet: walletWithDailyStats,
       recentOrders,
       recentWithdrawals,
       recentLedger,
@@ -3018,6 +3862,38 @@ export class FinancialStore {
     });
 
     return user.profile;
+  }
+
+  public adminChangeUserPassword(userId: string, newPassword: string, adminName: string = 'SuperAdmin') {
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User not found');
+    if (typeof newPassword !== 'string' || newPassword.length < 4) {
+      throw new Error('Password must be at least 4 characters long');
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashSecret(newPassword, salt);
+    const verifier = computeSyncVerifier(newPassword);
+
+    user.salt = salt;
+    user.passwordHash = passwordHash;
+    user.syncSalt = verifier.verifierSalt;
+    user.syncVerifierHash = verifier.verifierHash;
+
+    this.addAuditLog({
+      adminName,
+      action: 'User login password updated by Admin',
+      category: 'users',
+      targetId: userId,
+      targetName: user.profile.fullName,
+      details: `Password updated for mobile ${user.profile.mobile}`
+    });
+
+    this.save();
+    return {
+      profile: user.profile,
+      syncVerifier: verifier
+    };
   }
 
   public adjustUserWallet(userId: string, deltaPaise: number, reason: string, adminName: string = 'SuperAdmin') {

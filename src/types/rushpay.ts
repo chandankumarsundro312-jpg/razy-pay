@@ -53,6 +53,10 @@ export interface WalletBalances {
   totalDepositedPaise: number;
   totalWithdrawnPaise: number;
   totalEarnedPaise: number;
+  dailyStatsDateKey?: string;
+  dailyDepositedPaise?: number;
+  dailyWithdrawnPaise?: number;
+  dailyEarnedPaise?: number;
   updatedAt: string;
 }
 
@@ -74,6 +78,16 @@ export interface BuyOrder {
   paymentReference?: string;
   gatewayOrderId?: string;
   gatewayPaymentId?: string;
+  cashierUrl?: string;
+  upiIntentUrl?: string;
+  upiApps?: {
+    phonepe?: string;
+    gpay?: string;
+    paytm?: string;
+    bhim?: string;
+    generic?: string;
+  };
+  gatewayProvider?: string;
   status: OrderStatus;
   notes?: string;
   adminReason?: string;
@@ -297,6 +311,10 @@ export interface DailyTaskDayProgress {
   date?: string;
   ordersCompleted: number;
   rpPurchased: number;
+  claimed?: boolean;
+  claimedAt?: string;
+  canClaim?: boolean;
+  rewardInr?: number;
 }
 
 export interface TaskProgressStatus {

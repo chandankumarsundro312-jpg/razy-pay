@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import QRCode from 'qrcode';
 import {
   Wallet,
   ArrowUpRight,
@@ -12,7 +11,6 @@ import {
   Check,
   CreditCard,
   Lock,
-  QrCode,
   Users,
   Search,
   ExternalLink,
@@ -39,7 +37,9 @@ import {
   UserPlus,
   Share2,
   History,
-  Flame
+  Flame,
+  Pencil,
+  Zap
 } from 'lucide-react';
 import {
   UserProfile,
@@ -58,6 +58,7 @@ import {
 import { rushApi } from '../../utils/rushApi';
 import { api } from '../../utils/api';
 import { HomeFeatureGrid } from './HomeFeatureGrid';
+import { HomeUserGuide } from './HomeUserGuide';
 import {
   syncOrderToFirestore,
   syncWithdrawalToFirestore,
@@ -85,6 +86,72 @@ interface RushDashboardProps {
   onLogout: () => void;
   onOpenAdmin?: () => void;
 }
+
+// Mask 5 characters/digits of the UPI ID / account number for display in Sell RP
+const maskSellUpiIdentifier = (value?: string): string => {
+  if (!value) return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  const atIndex = trimmed.indexOf('@');
+  const localPart = atIndex >= 0 ? trimmed.slice(0, atIndex) : trimmed;
+  const domainPart = atIndex >= 0 ? trimmed.slice(atIndex) : '';
+
+  const maskCount = Math.min(5, localPart.length);
+  const visibleCount = localPart.length - maskCount;
+  const startVisible = Math.ceil(visibleCount / 2);
+  const endVisible = visibleCount - startVisible;
+
+  const maskedLocal =
+    localPart.slice(0, startVisible) +
+    '*'.repeat(maskCount) +
+    (endVisible > 0 ? localPart.slice(localPart.length - endVisible) : '');
+
+  return `${maskedLocal}${domainPart}`;
+};
+
+const toIstDateKey = (input?: string | Date): string => {
+  const dateObj = input ? (typeof input === 'string' ? new Date(input) : input) : new Date();
+  const safeDate = Number.isNaN(dateObj.getTime()) ? new Date() : dateObj;
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(safeDate);
+  } catch {
+    return new Date(safeDate.getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+};
+
+const getCurrentIstDateKey = (): string => toIstDateKey(new Date());
+
+const getMsUntilNextIstMidnight = (): number => {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const elapsedTodayIstMs = (Date.now() + IST_OFFSET_MS) % DAY_MS;
+  return Math.max(1000, DAY_MS - elapsedTodayIstMs + 500);
+};
+
+const formatTxDateTime = (input?: string | Date): string => {
+  if (!input) return '—';
+  const dateObj = typeof input === 'string' ? new Date(input) : input;
+  if (Number.isNaN(dateObj.getTime())) return '—';
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    }).format(dateObj);
+  } catch {
+    return dateObj.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+  }
+};
 
 export const RushDashboard: React.FC<RushDashboardProps> = ({
   profile,
@@ -115,11 +182,101 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   const [buySearchQuery, setBuySearchQuery] = useState<string>('');
   const [isSubmittingBuy, setIsSubmittingBuy] = useState(false);
   const [createdOrder, setCreatedOrder] = useState<BuyOrder | null>(null);
+  const [paymentViewMode, setPaymentViewMode] = useState<'cashier' | 'qr'>('cashier');
   const [utrInput, setUtrInput] = useState('');
   const [isConfirmingUtr, setIsConfirmingUtr] = useState(false);
+  const [isCheckingGateway, setIsCheckingGateway] = useState(false);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+
+  // Editable Profile Username state (auto-persisted to backend server & Cloud Firestore)
+  const [displayedFullName, setDisplayedFullName] = useState<string>(profile.fullName || '');
+  const [isEditingUsername, setIsEditingUsername] = useState<boolean>(false);
+  const [usernameDraft, setUsernameDraft] = useState<string>(profile.fullName || '');
+  const [isSavingUsername, setIsSavingUsername] = useState<boolean>(false);
+  const cancelUsernameEditRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    setDisplayedFullName(profile.fullName || '');
+    if (!isEditingUsername) {
+      setUsernameDraft(profile.fullName || '');
+    }
+  }, [profile.fullName, isEditingUsername]);
+
+  const handleSaveUsername = async (overrideName?: string) => {
+    const raw = overrideName !== undefined ? overrideName : usernameDraft;
+    const cleaned = raw.replace(/\s+/g, ' ').trim();
+
+    if (!cleaned || cleaned.length < 2) {
+      setActionError('Username must be at least 2 characters long.');
+      setUsernameDraft(displayedFullName);
+      setIsEditingUsername(false);
+      return;
+    }
+
+    if (cleaned === displayedFullName.trim()) {
+      setIsEditingUsername(false);
+      return;
+    }
+
+    setIsSavingUsername(true);
+    setActionError(null);
+    try {
+      const res = await rushApi.updateProfile({ fullName: cleaned });
+      const updatedProfile = res?.profile || { ...profile, fullName: cleaned };
+      setDisplayedFullName(updatedProfile.fullName);
+      setUsernameDraft(updatedProfile.fullName);
+      setIsEditingUsername(false);
+      syncUserToFirestore({ profile: updatedProfile, wallet }).catch(() => {});
+      onRefreshData();
+      setActionSuccess('Username updated & saved to server!');
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to update username');
+    } finally {
+      setIsSavingUsername(false);
+    }
+  };
   const [actionError, setActionError] = useState<string | null>(null);
   const [isPayingRazorpay, setIsPayingRazorpay] = useState(false);
+
+  // One-time Referral Code entry inside My Team (hides permanently once applied)
+  const [referralCodeInput, setReferralCodeInput] = useState<string>('');
+  const [isApplyingReferral, setIsApplyingReferral] = useState<boolean>(false);
+  const [referralApplyError, setReferralApplyError] = useState<string | null>(null);
+  const [hasAppliedReferralCode, setHasAppliedReferralCode] = useState<boolean>(
+    Boolean(profile.referredBy)
+  );
+
+  useEffect(() => {
+    if (profile.referredBy) {
+      setHasAppliedReferralCode(true);
+    }
+  }, [profile.referredBy]);
+
+  const handleApplyReferralCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = referralCodeInput.trim().toUpperCase();
+    if (!cleaned) {
+      setReferralApplyError('Please enter a referral code.');
+      return;
+    }
+
+    setIsApplyingReferral(true);
+    setReferralApplyError(null);
+    setActionError(null);
+    try {
+      const res = await rushApi.applyReferralCode(cleaned);
+      const updatedProfile = res?.profile || { ...profile, referredBy: cleaned };
+      setHasAppliedReferralCode(true);
+      setReferralCodeInput('');
+      syncUserToFirestore({ profile: updatedProfile, wallet }).catch(() => {});
+      onRefreshData();
+      setActionSuccess(res?.message || 'Referral code applied successfully!');
+    } catch (err: any) {
+      setReferralApplyError(err?.message || 'Failed to apply referral code.');
+    } finally {
+      setIsApplyingReferral(false);
+    }
+  };
 
   // Auto-hide success notice after exactly 5 seconds
   useEffect(() => {
@@ -144,10 +301,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     id: string;
     level: string;
     amount: number;
-    baseCommission: number; // 6% of amount
+    baseCommission: number; // 9% of amount
     additionalCommission: number; // configured ₹2
-    totalCommission: number; // 6% + ₹2
-    finalRp: number; // Order Amount + 6% + ₹2
+    totalCommission: number; // 9% + ₹2
+    finalRp: number; // Order Amount + 9% + ₹2
   }
 
   // Configured additional commission: ₹2
@@ -186,13 +343,13 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     }
 
     const plans: PlanTier[] = Array.from(chosenAmounts).map((amt, idx) => {
-      // 6% commission automatically calculate ho
-      const baseCommission = Number((amt * 0.06).toFixed(2));
+      // 9% commission automatically calculate ho
+      const baseCommission = Number((amt * 0.09).toFixed(2));
       // Additional Commission L3 tak hi rakho (L1, L2, L3 get ₹2, L4+ get ₹0)
       const isEligibleForAdditionalCommission = ['L1', 'L2', 'L3'].includes(level);
       const additionalCommission = isEligibleForAdditionalCommission ? ADDITIONAL_COMMISSION_INR : 0;
       const totalCommission = Number((baseCommission + additionalCommission).toFixed(2));
-      // Final RP = Order Amount + 6% Commission + Additional Commission
+      // Final RP = Order Amount + 9% Commission + Additional Commission
       const finalRp = Number((amt + totalCommission).toFixed(2));
 
       return {
@@ -394,46 +551,59 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     setTimeout(() => setCopiedRefLink(false), 2000);
   };
 
-  // Dynamic UPI QR Code for exact order amount
-  const TARGET_UPI_ID = 'razypy@ptyes';
-  const [orderQrUrl, setOrderQrUrl] = useState<string>('');
+  // Direct UPI Intent & Live SilkPay UPI App Targets (No QR Payment)
+  const TARGET_UPI_ID = config.depositUpiId || 'razypy@ptyes';
+  const TARGET_MERCHANT_NAME = config.merchantName || 'Razy Pay Official';
 
-  const orderUpiUri = useMemo(() => {
+  const isSafePaymentHref = (url?: string): boolean => {
+    if (!url || typeof url !== 'string') return false;
+    const trimmed = url.trim();
+    if (/^(upi|phonepe|tez|gpay|paytmmp|bhim):\/\//i.test(trimmed)) return true;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  };
+
+  const orderUpiQuery = useMemo(() => {
     if (!createdOrder) return '';
     const exactAmount = (createdOrder.inrAmountPaise / 100).toFixed(2);
-    return `upi://pay?pa=${encodeURIComponent(TARGET_UPI_ID)}&pn=${encodeURIComponent(
-      'Razy Pay Official'
+    return `pa=${encodeURIComponent(TARGET_UPI_ID)}&pn=${encodeURIComponent(
+      TARGET_MERCHANT_NAME
     )}&am=${exactAmount}&cu=INR&tn=${encodeURIComponent(`Order ${createdOrder.id}`)}`;
-  }, [createdOrder]);
+  }, [createdOrder, TARGET_UPI_ID, TARGET_MERCHANT_NAME]);
 
-  useEffect(() => {
-    if (!createdOrder || !orderUpiUri) {
-      setOrderQrUrl('');
-      return;
+  const orderUpiApps = useMemo(() => {
+    if (!createdOrder) {
+      return { phonepe: '', gpay: '', paytm: '', bhim: '', anyUpi: '', isLiveSilkPay: false };
     }
+    const fallbackAny = orderUpiQuery ? `upi://pay?${orderUpiQuery}` : '';
+    const fallbackPhonePe = orderUpiQuery ? `phonepe://pay?${orderUpiQuery}` : '';
+    const fallbackGpay = orderUpiQuery ? `tez://upi/pay?${orderUpiQuery}` : '';
+    const fallbackPaytm = orderUpiQuery ? `paytmmp://pay?${orderUpiQuery}` : '';
 
-    let isMounted = true;
-    QRCode.toDataURL(orderUpiUri, {
-      width: 320,
-      margin: 1,
-      color: { dark: '#020617', light: '#ffffff' }
-    })
-      .then((url) => {
-        if (isMounted) setOrderQrUrl(url);
-      })
-      .catch((err) => {
-        console.warn('QRCode toDataURL fallback:', err);
-        if (isMounted) {
-          setOrderQrUrl(
-            `https://api.qrserver.com/v1/create-qr-code/?size=320x320&data=${encodeURIComponent(orderUpiUri)}`
-          );
-        }
-      });
+    const liveCashier = isSafePaymentHref(createdOrder.cashierUrl) ? createdOrder.cashierUrl! : '';
+    const liveIntent = isSafePaymentHref(createdOrder.upiIntentUrl) ? createdOrder.upiIntentUrl! : '';
+    const isLiveSilkPay = Boolean(liveCashier || liveIntent);
 
-    return () => {
-      isMounted = false;
+    const pick = (preferred?: string, fallback?: string) => {
+      if (isSafePaymentHref(preferred)) return preferred!;
+      if (liveIntent) return liveIntent;
+      if (liveCashier) return liveCashier;
+      return isSafePaymentHref(fallback) ? fallback! : '';
     };
-  }, [createdOrder, orderUpiUri]);
+
+    return {
+      phonepe: pick(createdOrder.upiApps?.phonepe, fallbackPhonePe),
+      gpay: pick(createdOrder.upiApps?.gpay, fallbackGpay),
+      paytm: pick(createdOrder.upiApps?.paytm, fallbackPaytm),
+      bhim: pick(createdOrder.upiApps?.bhim, fallbackAny),
+      anyUpi: pick(createdOrder.upiApps?.generic || liveIntent || liveCashier, fallbackAny),
+      isLiveSilkPay
+    };
+  }, [createdOrder, orderUpiQuery]);
 
   // Fixed 5-Minute Countdown Timer for Dynamic UPI QR Code (300 seconds from order creation)
   const QR_EXPIRY_SECONDS = 300;
@@ -580,11 +750,39 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     }
   };
 
+  // Track current IST date and auto-refresh Total Deposited / Total Withdrawn / Total Earned at 12:00 AM IST midnight
+  const [istDateKey, setIstDateKey] = useState<string>(() => getCurrentIstDateKey());
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const scheduleNextMidnightRefresh = () => {
+      const ms = getMsUntilNextIstMidnight();
+      timer = setTimeout(() => {
+        setIstDateKey(getCurrentIstDateKey());
+        onRefreshData();
+        scheduleNextMidnightRefresh();
+      }, ms);
+    };
+    scheduleNextMidnightRefresh();
+    return () => clearTimeout(timer);
+  }, [onRefreshData]);
+
+  const isDailyStatsForToday = !wallet.dailyStatsDateKey || wallet.dailyStatsDateKey === istDateKey;
+  const effectiveDailyDepositedPaise = isDailyStatsForToday
+    ? (wallet.dailyDepositedPaise ?? 0)
+    : 0;
+  const effectiveDailyWithdrawnPaise = isDailyStatsForToday
+    ? (wallet.dailyWithdrawnPaise ?? 0)
+    : 0;
+  const effectiveDailyEarnedPaise = isDailyStatsForToday
+    ? (wallet.dailyEarnedPaise ?? 0)
+    : 0;
+
   const availableInr = (wallet.availablePaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
   const inReviewInr = (wallet.inReviewPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
-  const totalDepositedInr = (wallet.totalDepositedPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
-  const totalWithdrawnInr = (wallet.totalWithdrawnPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
-  const totalEarnedInr = (wallet.totalEarnedPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
+  const totalDepositedInr = (effectiveDailyDepositedPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
+  const totalWithdrawnInr = (effectiveDailyWithdrawnPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
+  const totalEarnedInr = (effectiveDailyEarnedPaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 });
 
   // Handle Buy & Open Dynamic QR Directly
   const triggerBuyOrder = async (targetAmount?: number, planLevel?: string) => {
@@ -612,16 +810,75 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
         setOrderClockOffsetMs(0);
       }
       expiredOrderTriggeredRef.current = null;
+      const hasCashier = isSafeGatewayUrl(res.order.cashierUrl);
+      setPaymentViewMode(hasCashier ? 'cashier' : 'qr');
       setCreatedOrder(res.order);
       syncOrderToFirestore(res.order).catch(() => {});
       onRefreshData();
-      setActionSuccess(`Order ${res.order.id} for ₹${numAmount} initiated! Scan QR code to complete payment.`);
+      setActionSuccess(
+        hasCashier
+          ? `Order ${res.order.id} for ₹${numAmount} opened! Complete your payment via SilkPay UPI Apps.`
+          : `Order ${res.order.id} for ₹${numAmount} initiated! Select any UPI App to complete payment.`
+      );
     } catch (err: any) {
       setActionError(err.message || 'Failed to place buy order');
     } finally {
       setIsSubmittingBuy(false);
     }
   };
+
+  const isSafeGatewayUrl = (url?: string): boolean => {
+    if (!url) return false;
+    try {
+      const parsed = new URL(url);
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  };
+
+  const handleCheckGatewayStatus = async (silent = false) => {
+    if (!createdOrder || isCheckingGateway) return;
+    if (!silent) {
+      setIsCheckingGateway(true);
+      setActionError(null);
+    }
+    try {
+      const res = await rushApi.checkOrderGatewayStatus(createdOrder.id);
+      if (res?.order) {
+        syncOrderToFirestore(res.order).catch(() => {});
+      }
+      if (res?.isPaid || res?.order?.status === 'approved') {
+        setActionSuccess(
+          res.message || `🎉 Payment confirmed for Order ${createdOrder.id}! Balance credited to your wallet.`
+        );
+        setCreatedOrder(null);
+        setUtrInput('');
+        onRefreshData();
+      } else if (!silent) {
+        setActionError(res.message || 'Payment not confirmed yet. Please complete payment on the cashier page.');
+      }
+    } catch (err: any) {
+      if (!silent) {
+        setActionError(err.message || 'Unable to verify payment status right now.');
+      }
+    } finally {
+      if (!silent) {
+        setIsCheckingGateway(false);
+      }
+    }
+  };
+
+  // Automatic background status recovery polling when a live Gateway cashierUrl is active
+  useEffect(() => {
+    if (!createdOrder || !createdOrder.cashierUrl || createdOrder.status === 'approved' || isQrExpired) {
+      return;
+    }
+    const interval = setInterval(() => {
+      handleCheckGatewayStatus(true);
+    }, 6000);
+    return () => clearInterval(interval);
+  }, [createdOrder?.id, createdOrder?.cashierUrl, createdOrder?.status, isQrExpired]);
 
   const handleConfirmUtr = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -640,7 +897,11 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
       if (res?.order) {
         syncOrderToFirestore(res.order).catch(() => {});
       }
-      setActionSuccess(`UTR submitted successfully for Order ${createdOrder.id}! Your payment is now under admin verification. Balance will be credited once verified & approved by admin.`);
+      setActionSuccess(
+        res?.autoApproved
+          ? res.message || `🎉 Payment verified automatically for Order ${createdOrder.id}! Balance credited.`
+          : `UTR submitted successfully for Order ${createdOrder.id}! Your payment is under verification.`
+      );
       setCreatedOrder(null);
       setUtrInput('');
       onRefreshData();
@@ -1094,6 +1355,12 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               onErrorMessage={(msg) => setActionError(msg)}
               onNavigateToBuy={() => setActiveTab('buy')}
             />
+
+            <HomeUserGuide
+              onNavigateToBuy={() => setActiveTab('buy')}
+              onNavigateToSell={() => setActiveTab('sell')}
+              onNavigateToProfile={() => setActiveTab('profile')}
+            />
           </div>
         )}
 
@@ -1286,20 +1553,20 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                               <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                             ) : (
                               <>
-                                <QrCode className="w-3.5 h-3.5" />
-                                <span>Receive</span>
+                                <Zap className="w-3.5 h-3.5" />
+                                <span>Buy</span>
                               </>
                             )}
                           </button>
                         </div>
 
-                        {/* 3. Middle & Bottom: 6% Commission down to Final RP in Frosted Glass Panel */}
+                        {/* 3. Middle & Bottom: 9% Commission down to Final RP in Frosted Glass Panel */}
                         <div className="p-3 rounded-2xl bg-white/[0.04] backdrop-blur-md border border-white/10 space-y-2 shadow-inner">
-                          {/* 6% Commission Row */}
+                          {/* 9% Commission Row */}
                           <div className="flex items-center justify-between text-[11px] text-slate-300 font-medium">
                             <span className="flex items-center gap-1.5">
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                              <span>6% Commission</span>
+                              <span>9% Commission</span>
                             </span>
                             <span className="font-mono font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-lg border border-emerald-500/20">
                               +₹{plan.baseCommission.toFixed(2)}
@@ -1324,9 +1591,76 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               )}
             </div>
 
-            {/* Dedicated Full-Screen Order Page Modal (Opens on 'Receive' tap, does not show below plans) */}
+            {/* Dedicated Full-Screen Order Page Modal (Opens SilkPay Cashier immediately on 'Buy' tap) */}
             {createdOrder && (
               <div className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col animate-in fade-in zoom-in-95 duration-200">
+                {paymentViewMode === 'cashier' && isSafeGatewayUrl(createdOrder.cashierUrl) && !isQrExpired ? (
+                  <>
+                    {/* Compact Top Bar for Instant Full-Screen SilkPay Cashier */}
+                    <div className="shrink-0 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 shadow-lg">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 flex items-center justify-center shrink-0">
+                          <Zap className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-black text-sm sm:text-base text-white">
+                              ₹{(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')}
+                            </span>
+                            {/* 5-minute countdown timer hidden per user request */}
+                          </div>
+                          {/* Order ID text hidden per user request */}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isCheckingGateway}
+                          onClick={() => handleCheckGatewayStatus(false)}
+                          className="px-2.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[11px] uppercase tracking-wider flex items-center gap-1 cursor-pointer active:scale-95 disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${isCheckingGateway ? 'animate-spin' : ''}`} />
+                          <span>{isCheckingGateway ? 'Checking' : 'Verify'}</span>
+                        </button>
+                        {/* ExternalLink arrow button hidden per user request */}
+                        <button
+                          type="button"
+                          onClick={() => setCreatedOrder(null)}
+                          className="p-2 hover:bg-slate-800 text-slate-400 hover:text-white rounded-xl transition-all cursor-pointer border border-slate-800"
+                          title="Close Cashier"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Full-Screen Live SilkPay Cashier Iframe */}
+                    <div className="flex-1 w-full bg-white relative overflow-hidden">
+                      <iframe
+                        src={createdOrder.cashierUrl}
+                        title={`Payment Cashier ${createdOrder.id}`}
+                        className="w-full h-full border-0"
+                        allow="payment"
+                      />
+                    </div>
+
+                    {/* Compact Bottom Switch Bar for All UPI Apps / UTR */}
+                    <div className="shrink-0 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-400 font-medium truncate">
+                        SilkPay Live UPI • Auto-verifying payment
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPaymentViewMode('qr')}
+                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold text-[11px] shrink-0 cursor-pointer transition-colors"
+                      >
+                        All UPI Apps / UTR
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
                 {/* Full Screen Header */}
                 <div className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-4 sm:px-6 py-4 flex items-center justify-between shadow-lg">
                   <div className="flex items-center gap-3">
@@ -1337,19 +1671,28 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
                         Order Payment
                       </h3>
-                      <span className="text-[11px] text-blue-400 font-medium">
-                        Order ID: {createdOrder.id}
-                      </span>
+                      {/* Order ID text hidden per user request */}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setCreatedOrder(null)}
-                    className="p-2.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-2xl transition-all cursor-pointer border border-slate-800"
-                    title="Close Order Page"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {isSafeGatewayUrl(createdOrder.cashierUrl) && !isQrExpired && (
+                      <button
+                        type="button"
+                        onClick={() => setPaymentViewMode('cashier')}
+                        className="px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 font-bold text-xs cursor-pointer transition-all"
+                      >
+                        Open Cashier
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCreatedOrder(null)}
+                      className="p-2.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-2xl transition-all cursor-pointer border border-slate-800"
+                      title="Close Order Page"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Full Screen Scrollable Order Page Body */}
@@ -1364,190 +1707,158 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       </span>
                     </div>
                     <div className="text-right px-3.5 py-2 rounded-2xl bg-white/[0.04] backdrop-blur-md border border-white/10">
-                      <span className="text-[9px] text-slate-300 uppercase font-black tracking-widest block">Wallet Credits (+6%)</span>
+                      <span className="text-[9px] text-slate-300 uppercase font-black tracking-widest block">Wallet Credits (+9%)</span>
                       <span className="font-mono font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-300 to-indigo-200 text-base">
-                        {(createdOrder.unitsEstimated || (createdOrder.netAmountPaise || Math.round(createdOrder.inrAmountPaise * 1.06)) / 100).toFixed(2)} RP
+                        {(createdOrder.unitsEstimated || (createdOrder.netAmountPaise || Math.round(createdOrder.inrAmountPaise * 1.09)) / 100).toFixed(2)} RP
                       </span>
                     </div>
                   </div>
 
-                  {/* 5-Minute Countdown Timer (Placed Directly Above Dynamic UPI QR Code) */}
-                  <div
-                    className={`p-4 sm:p-5 rounded-3xl border shadow-2xl transition-all relative overflow-hidden backdrop-blur-xl ${
-                      isQrExpired
-                        ? 'bg-rose-950/40 border-rose-500/50 text-rose-200'
-                        : qrSecondsLeft <= 60
-                        ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
-                        : 'bg-slate-900/90 border-blue-500/30 text-white'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 shadow-inner ${
-                            isQrExpired
-                              ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
-                              : qrSecondsLeft <= 60
-                              ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40 animate-pulse'
-                              : 'bg-blue-500/20 text-blue-400 border border-blue-500/40'
-                          }`}
-                        >
-                          <Clock className={`w-5 h-5 ${qrSecondsLeft <= 60 && !isQrExpired ? 'animate-spin' : ''}`} />
-                        </div>
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs sm:text-sm font-black text-white tracking-wide block">
-                              {isQrExpired ? 'Order Failed (Timed Out)' : 'QR Payment Window'}
-                            </span>
-                            {isQrExpired && (
-                              <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                                Failed
-                              </span>
-                            )}
-                          </div>
-                          {isQrExpired && (
-                            <span className="text-[10px] text-slate-400 block mt-0.5">
-                              UTR was not submitted within 5 minutes. Moved to Fail History.
-                            </span>
-                          )}
-                        </div>
-                      </div>
+                  {/* 5-Minute Countdown Timer hidden per user request */}
 
-                      <div className="flex items-center gap-2.5">
-                        <div className="text-right">
-                          <span
-                            className={`font-mono text-2xl sm:text-3xl font-black tracking-widest block leading-none ${
-                              isQrExpired
-                                ? 'text-rose-400'
-                                : qrSecondsLeft <= 60
-                                ? 'text-amber-400'
-                                : 'text-emerald-400'
-                            }`}
-                          >
-                            {formatQrTimer(qrSecondsLeft)}
-                          </span>
-                          {isQrExpired && (
-                            <span className="text-[9px] uppercase tracking-wider text-slate-400 font-bold block mt-1">
-                              FAILED
-                            </span>
-                          )}
-                        </div>
-
-                        {isQrExpired && (
-                          <button
-                            type="button"
-                            onClick={handleOpenFailHistory}
-                            className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold transition-all shadow-md flex items-center gap-1.5 cursor-pointer active:scale-95 shrink-0"
-                            title="View Fail History"
-                          >
-                            <History className="w-3.5 h-3.5" />
-                            <span>Fail History</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Progress Bar Line */}
-                    <div className="mt-3.5 w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
-                      <div
-                        className={`h-full transition-all duration-1000 ${
-                          isQrExpired
-                            ? 'bg-rose-500 w-0'
-                            : qrSecondsLeft <= 60
-                            ? 'bg-amber-500'
-                            : 'bg-gradient-to-r from-blue-500 to-emerald-400'
-                        }`}
-                        style={{
-                          width: `${Math.min(100, Math.max(0, (qrSecondsLeft / QR_EXPIRY_SECONDS) * 100))}%`
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* 1. Dynamic UPI QR Code Card for Exact Amount (razypy@ptyes) */}
-                  <div className="p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl space-y-4 text-center relative overflow-hidden">
+                  {/* 1. Pay via All UPI Apps Card (Live SilkPay / Direct UPI Apps — No QR Payment) */}
+                  <div className="p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl space-y-4 relative overflow-hidden">
                     <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-emerald-400/50 to-transparent pointer-events-none" />
 
                     <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-                      <div className="flex items-center gap-2">
-                        <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center">
-                          <QrCode className="w-4 h-4" />
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                          <Zap className="w-4 h-4" />
                         </div>
                         <div className="text-left">
-                          <h4 className="font-bold text-xs sm:text-sm text-white">QR</h4>
+                          <h4 className="font-black text-xs sm:text-sm text-white tracking-tight">
+                            Pay via Any UPI App
+                          </h4>
+                          <span className="text-[10px] text-emerald-300/90 font-semibold block">
+                            {orderUpiApps.isLiveSilkPay ? 'SilkPay Live Gateway Active' : 'PhonePe • Google Pay • Paytm • BHIM'}
+                          </span>
                         </div>
                       </div>
-                      <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono text-xs font-black">
+                      <span className="px-2.5 py-1 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono text-xs font-black">
                         ₹{(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')}
                       </span>
                     </div>
 
-                    {/* High-Contrast Crisp QR Code Container with 5-Min Expiration Overlay */}
-                    <div className="relative p-4 bg-white rounded-2xl shadow-xl max-w-[250px] mx-auto border-2 border-slate-200 flex flex-col items-center overflow-hidden">
-                      {orderQrUrl ? (
-                        <img
-                          src={orderQrUrl}
-                          alt={`UPI QR code for ₹${(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')}`}
-                          className={`w-48 h-48 object-contain rounded-lg transition-all ${
-                            isQrExpired ? 'filter blur-sm opacity-20 grayscale' : ''
-                          }`}
-                        />
-                      ) : (
-                        <div className="w-48 h-48 flex items-center justify-center bg-slate-50 rounded-lg">
-                          <RefreshCw className="w-8 h-8 text-blue-600 animate-spin" />
+                    {isQrExpired ? (
+                      <div className="py-6 px-4 rounded-2xl bg-rose-950/30 border border-rose-500/30 text-center space-y-3">
+                        <div className="w-11 h-11 rounded-2xl bg-rose-500/20 border border-rose-500/40 text-rose-400 flex items-center justify-center mx-auto">
+                          <AlertCircle className="w-5 h-5" />
                         </div>
-                      )}
-
-                      {/* Expiration Overlay when fixed 5-min timer reaches 0 */}
-                      {isQrExpired && (
-                        <div className="absolute inset-0 bg-slate-950/92 backdrop-blur-sm flex flex-col items-center justify-center p-4 text-center animate-in fade-in duration-200">
-                          <div className="w-10 h-10 rounded-2xl bg-rose-500/20 border border-rose-500/40 text-rose-400 flex items-center justify-center mb-2 shadow-inner">
-                            <AlertCircle className="w-5 h-5" />
-                          </div>
+                        <div>
                           <span className="text-rose-400 font-black text-xs uppercase tracking-wider block">
                             Order Failed
                           </span>
-                          <span className="text-slate-300 text-[10px] mt-1 leading-tight block">
-                            UTR not submitted in 5 minutes
+                          <span className="text-slate-300 text-[11px] mt-1 block">
+                            Payment window expired after 5 minutes.
                           </span>
+                        </div>
+                        <div className="flex items-center justify-center gap-2">
                           <button
                             type="button"
                             onClick={handleOpenFailHistory}
-                            className="mt-3 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-lg active:scale-95 transition-all"
+                            className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer active:scale-95 transition-all"
                           >
                             <History className="w-3.5 h-3.5" />
-                            <span>View Fail History</span>
+                            <span>Fail History</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCreatedOrder(null)}
+                            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer active:scale-95 transition-all border border-slate-700"
+                          >
+                            New Order
                           </button>
                         </div>
-                      )}
-
-                      <div className="mt-2 text-center">
-                        <span className="font-mono text-sm font-black text-slate-900 block">
-                          ₹{(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')}
-                        </span>
                       </div>
-                    </div>
-
-                    {/* Pay via UPI App Intent Button for Mobile */}
-                    {isQrExpired ? (
-                      <button
-                        type="button"
-                        onClick={() => setCreatedOrder(null)}
-                        className="w-full py-3.5 px-4 rounded-2xl bg-slate-800 hover:bg-slate-700 text-rose-300 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer border border-rose-500/30"
-                      >
-                        <AlertCircle className="w-4 h-4 text-rose-400" />
-                        <span>Order Failed — Close &amp; Create New Order</span>
-                      </button>
                     ) : (
-                      <div className="w-full py-2 px-4 text-center text-slate-300 font-bold text-xs tracking-wide select-none pointer-events-none">
-                        Pay ₹{(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')} in Any UPI App
+                      <div className="space-y-3">
+                        {/* 4 Direct UPI App Launchers */}
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <a
+                            href={orderUpiApps.phonepe}
+                            target={orderUpiApps.phonepe.startsWith('http') ? '_blank' : undefined}
+                            rel={orderUpiApps.phonepe.startsWith('http') ? 'noopener noreferrer' : undefined}
+                            className="p-3.5 rounded-2xl bg-purple-600/15 hover:bg-purple-600/25 border border-purple-400/35 flex items-center justify-between gap-2 transition-all active:scale-95 group"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className="w-8 h-8 rounded-xl bg-purple-600 text-white font-black text-xs flex items-center justify-center shrink-0 shadow-md">
+                                Pe
+                              </span>
+                              <span className="font-bold text-xs text-white truncate">PhonePe</span>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-purple-300 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                          </a>
+
+                          <a
+                            href={orderUpiApps.gpay}
+                            target={orderUpiApps.gpay.startsWith('http') ? '_blank' : undefined}
+                            rel={orderUpiApps.gpay.startsWith('http') ? 'noopener noreferrer' : undefined}
+                            className="p-3.5 rounded-2xl bg-blue-600/15 hover:bg-blue-600/25 border border-blue-400/35 flex items-center justify-between gap-2 transition-all active:scale-95 group"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className="w-8 h-8 rounded-xl bg-blue-600 text-white font-black text-xs flex items-center justify-center shrink-0 shadow-md">
+                                G
+                              </span>
+                              <span className="font-bold text-xs text-white truncate">Google Pay</span>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-blue-300 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                          </a>
+
+                          <a
+                            href={orderUpiApps.paytm}
+                            target={orderUpiApps.paytm.startsWith('http') ? '_blank' : undefined}
+                            rel={orderUpiApps.paytm.startsWith('http') ? 'noopener noreferrer' : undefined}
+                            className="p-3.5 rounded-2xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 flex items-center justify-between gap-2 transition-all active:scale-95 group"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className="w-8 h-8 rounded-xl bg-sky-500 text-slate-950 font-black text-[10px] flex items-center justify-center shrink-0 shadow-md">
+                                Paytm
+                              </span>
+                              <span className="font-bold text-xs text-white truncate">Paytm</span>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-sky-300 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                          </a>
+
+                          <a
+                            href={orderUpiApps.bhim}
+                            target={orderUpiApps.bhim.startsWith('http') ? '_blank' : undefined}
+                            rel={orderUpiApps.bhim.startsWith('http') ? 'noopener noreferrer' : undefined}
+                            className="p-3.5 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 flex items-center justify-between gap-2 transition-all active:scale-95 group"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className="w-8 h-8 rounded-xl bg-emerald-500 text-slate-950 font-black text-[10px] flex items-center justify-center shrink-0 shadow-md">
+                                UPI
+                              </span>
+                              <span className="font-bold text-xs text-white truncate">BHIM / Other</span>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-emerald-300 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                          </a>
+                        </div>
+
+                        {/* Primary All UPI Apps Instant Pay CTA */}
+                        <a
+                          href={orderUpiApps.anyUpi}
+                          target={orderUpiApps.anyUpi.startsWith('http') ? '_blank' : undefined}
+                          rel={orderUpiApps.anyUpi.startsWith('http') ? 'noopener noreferrer' : undefined}
+                          className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-black text-xs uppercase tracking-wider shadow-xl shadow-emerald-500/25 flex items-center justify-center gap-2 transition-all active:scale-98"
+                        >
+                          <ExternalLink className="w-4 h-4" />
+                          <span>Pay ₹{(createdOrder.inrAmountPaise / 100).toLocaleString('en-IN')} via All UPI Apps</span>
+                        </a>
+
+                        {orderUpiApps.isLiveSilkPay && (
+                          <button
+                            type="button"
+                            disabled={isCheckingGateway}
+                            onClick={() => handleCheckGatewayStatus(false)}
+                            className="w-full py-3 px-4 rounded-2xl bg-slate-800/90 hover:bg-slate-800 border border-slate-700 text-emerald-300 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 disabled:opacity-60"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${isCheckingGateway ? 'animate-spin' : ''}`} />
+                            <span>{isCheckingGateway ? 'Checking SilkPay Status...' : 'Verify SilkPay Payment Status'}</span>
+                          </button>
+                        )}
                       </div>
                     )}
-
-                    {/* QR Payment Instruction Label */}
-                    <div className="flex items-center justify-center gap-2 pt-1 text-[10px] text-slate-400">
-                      <span className="px-2.5 py-0.5 rounded-lg bg-slate-800 border border-slate-700 font-semibold text-slate-300">Scan QR and Pay</span>
-                    </div>
                   </div>
 
                   {/* Submit 12-digit UPI UTR Form */}
@@ -1638,12 +1949,12 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       <span>
                         Official Channel:{' '}
                         <a
-                          href="https://t.me/RAZYPAYCUSTOMER"
+                          href="https://t.me/+F87Pjbs1nLExNjk5"
                           target="_blank"
                           rel="noreferrer"
                           className="text-sky-400 hover:underline font-semibold"
                         >
-                          t.me/RAZYPAYCUSTOMER
+                          Official Telegram Channel
                         </a>
                       </span>
                       <button
@@ -1656,6 +1967,8 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     </div>
                   </div>
                 </div>
+                  </>
+                )}
               </div>
             )}
 
@@ -1672,9 +1985,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
                         Buy RP History
                       </h3>
-                      <p className="text-[11px] text-blue-400 font-medium">
-                        Your deposit &amp; Buy RP orders ({recentOrders.length})
-                      </p>
                     </div>
                   </div>
                   <button
@@ -1781,6 +2091,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                                         UTR: <strong className="text-amber-300 font-mono">{utr}</strong>
                                       </span>
                                     )}
+                                    <span className="text-[10px] text-slate-400 font-mono flex items-center gap-1">
+                                      <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+                                      <span>{formatTxDateTime(o.createdAt)}</span>
+                                    </span>
                                     {effectiveStatus === 'rejected' && failReason && failReason !== 'UTR not submitted within 5 minutes' && (
                                       <span className="text-[10px] text-rose-400 block">
                                         Reason: {failReason}
@@ -1884,7 +2198,11 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                   ₹
                   {(
                     recentWithdrawals
-                      .filter((r) => r.status === 'completed')
+                      .filter(
+                        (r) =>
+                          r.status === 'completed' &&
+                          toIstDateKey(r.updatedAt || r.createdAt) === istDateKey
+                      )
                       .reduce((sum, r) => sum + (r.netAmountPaise || 0), 0) / 100
                   ).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                 </div>
@@ -1991,7 +2309,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                               </span>
                             )}
                           </div>
-                          <span className="font-mono text-xs text-blue-300 block truncate mt-0.5">{w.accountIdentifier}</span>
+                          <span className="font-mono text-xs text-blue-300 block truncate mt-0.5">{maskSellUpiIdentifier(w.accountIdentifier)}</span>
                           {w.ifsc && (
                             <span className="text-[10px] text-slate-400 block truncate">{w.ifsc}</span>
                           )}
@@ -2049,9 +2367,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
                         Add UPI ID Wallet
                       </h3>
-                      <span className="text-[11px] text-blue-400 font-medium">
-                        Instant 24/7 UPI ID Settlement
-                      </span>
                     </div>
                   </div>
                   <button
@@ -2068,10 +2383,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 <div className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 max-w-lg mx-auto w-full space-y-5 text-xs">
                   {/* Wallet Registration Form (UPI ID Exclusively) */}
                   <form onSubmit={handleSaveWallet} className="p-6 rounded-3xl bg-slate-900 border border-slate-800 space-y-5 shadow-xl">
-                    <div className="flex items-center gap-2 pb-2 border-b border-slate-800 text-blue-400 font-bold text-xs">
-                      <CreditCard className="w-4 h-4" />
-                      <span>Instant UPI Settlement (NPCI 24/7)</span>
-                    </div>
 
                     {/* 2x2 Square Shape UPI Provider Selector */}
                     <div>
@@ -2201,7 +2512,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         placeholder="e.g. mobile@upi or yourname@okaxis"
                         className="w-full px-4 py-3 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
                       />
-                      <span className="text-[10px] text-slate-500 mt-1 block">Payouts are settled instantly 24/7 directly to this UPI ID</span>
                     </div>
 
                     <div className="pt-3 flex items-center gap-3">
@@ -2355,7 +2665,11 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                                     </span>
                                   </div>
                                   <span className="text-[11px] text-slate-300 font-medium block truncate">
-                                    Account: <strong className="text-white font-mono">{r.destinationAccount?.upiId || r.destinationAccount?.accountNumber}</strong>
+                                    Account: <strong className="text-white font-mono">{maskSellUpiIdentifier(r.destinationAccount?.upiId || r.destinationAccount?.accountNumber)}</strong>
+                                  </span>
+                                  <span className="text-[10px] text-slate-400 font-mono flex items-center gap-1">
+                                    <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+                                    <span>{formatTxDateTime(r.createdAt)}</span>
                                   </span>
                                   {showCountdown && secsLeft !== null && (
                                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/30 text-blue-300 font-mono text-[11px] font-bold">
@@ -2437,7 +2751,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         {l.description || l.entryType}
                       </td>
                       <td className="p-3 text-slate-400 font-mono text-[10px] whitespace-nowrap">
-                        {l.createdAt ? new Date(l.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'}
+                        {formatTxDateTime(l.createdAt)}
                       </td>
                       <td className={`p-3 font-mono font-bold text-right ${l.amountPaise >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                         {l.amountPaise >= 0 ? '+' : ''}₹{(l.amountPaise / 100).toLocaleString('en-IN')}
@@ -2597,6 +2911,49 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               </button>
             </div>
 
+            {/* Enter Referral Code Box (One-Time Only — Hides Permanently After Use) */}
+            {!profile.referredBy && !hasAppliedReferralCode && (
+              <form
+                onSubmit={handleApplyReferralCode}
+                className="p-4 sm:p-5 rounded-2xl bg-slate-950/80 border border-indigo-500/30 space-y-3"
+              >
+                <div className="space-y-0.5">
+                  <span className="text-xs font-black uppercase tracking-wider text-indigo-300 block">
+                    Enter Referral Code
+                  </span>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="text"
+                    value={referralCodeInput}
+                    onChange={(e) => {
+                      setReferralCodeInput(e.target.value.toUpperCase());
+                      if (referralApplyError) setReferralApplyError(null);
+                    }}
+                    placeholder="Enter Referral Code (e.g. RP-1234AB)"
+                    maxLength={24}
+                    disabled={isApplyingReferral}
+                    className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 focus:border-indigo-500 focus:outline-none text-white font-mono text-xs sm:text-sm uppercase tracking-wider placeholder:normal-case placeholder:font-sans placeholder:text-slate-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isApplyingReferral || !referralCodeInput.trim()}
+                    className="min-h-[44px] px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs sm:text-sm transition-all cursor-pointer active:scale-95 shrink-0"
+                  >
+                    {isApplyingReferral ? 'Applying...' : 'Apply Code'}
+                  </button>
+                </div>
+
+                {referralApplyError && (
+                  <p className="text-xs text-rose-400 font-medium flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{referralApplyError}</span>
+                  </p>
+                )}
+              </form>
+            )}
+
             {/* Referred Friends History */}
             <div className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-3">
               <div className="flex items-center justify-between">
@@ -2621,9 +2978,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         </span>
                         <span className="text-[10px] text-slate-400 font-mono block">
                           {r.referredUserMobile ? `+91 ******${String(r.referredUserMobile).slice(-4)}` : r.referredUserId}
-                          {r.createdAt
-                            ? ` • ${new Date(r.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`
-                            : ''}
+                          {r.createdAt ? ` • ${formatTxDateTime(r.createdAt)}` : ''}
                         </span>
                       </div>
                       <div className="text-right shrink-0">
@@ -2650,11 +3005,86 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               <div className="flex items-center gap-4">
                 {/* Circular Profile Avatar */}
                 <div className="w-16 h-16 rounded-full bg-gradient-to-tr from-purple-500 via-indigo-500 to-blue-500 text-white font-black text-2xl flex items-center justify-center shadow-lg shadow-purple-500/30 ring-4 ring-purple-500/20 shrink-0">
-                  {profile.fullName ? profile.fullName.charAt(0).toUpperCase() : 'U'}
+                  {displayedFullName ? displayedFullName.charAt(0).toUpperCase() : 'U'}
                 </div>
 
                 <div className="min-w-0 flex-1">
-                  <h3 className="font-black text-lg text-white truncate">{profile.fullName}</h3>
+                  {isEditingUsername ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleSaveUsername();
+                      }}
+                      className="flex items-center gap-1.5"
+                    >
+                      <input
+                        type="text"
+                        value={usernameDraft}
+                        onChange={(e) => setUsernameDraft(e.target.value)}
+                        onBlur={() => {
+                          if (cancelUsernameEditRef.current) {
+                            cancelUsernameEditRef.current = false;
+                            return;
+                          }
+                          handleSaveUsername();
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            cancelUsernameEditRef.current = true;
+                            setUsernameDraft(displayedFullName);
+                            setIsEditingUsername(false);
+                          }
+                        }}
+                        maxLength={50}
+                        autoFocus
+                        disabled={isSavingUsername}
+                        placeholder="Enter username"
+                        className="min-w-0 flex-1 px-3 py-1.5 rounded-xl bg-slate-950/90 border border-purple-400/50 text-white font-bold text-sm focus:outline-none focus:border-purple-300"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isSavingUsername}
+                        onMouseDown={(e) => e.preventDefault()}
+                        title="Save username"
+                        className="p-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white transition-all cursor-pointer shrink-0 disabled:opacity-50"
+                      >
+                        {isSavingUsername ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Check className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onMouseDown={() => {
+                          cancelUsernameEditRef.current = true;
+                        }}
+                        onClick={() => {
+                          setUsernameDraft(displayedFullName);
+                          setIsEditingUsername(false);
+                        }}
+                        title="Cancel"
+                        className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-all cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <h3 className="font-black text-lg text-white truncate">{displayedFullName}</h3>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUsernameDraft(displayedFullName);
+                          setIsEditingUsername(true);
+                        }}
+                        title="Edit username"
+                        className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-purple-200 hover:text-white transition-all cursor-pointer shrink-0 active:scale-95"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                   {/* Registered mobile number with show/hide icon */}
                   <div className="flex items-center gap-2 mt-0.5">
                     <span className="font-mono text-sm text-purple-200 tracking-wider">
@@ -2768,24 +3198,11 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
 
             {/* 4. Profile Menu: White Rounded Card */}
             <div className="bg-white rounded-3xl p-2 shadow-xl divide-y divide-slate-100 text-slate-800">
-              {/* Newbie Rewards */}
-              <button
-                type="button"
-                onClick={() => setActiveProfileModal('newbie')}
-                className="w-full p-4 flex items-center justify-between hover:bg-slate-50 rounded-2xl transition-colors cursor-pointer text-left"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
-                    <Gift className="w-5 h-5" />
-                  </div>
-                  <span className="font-bold text-sm text-slate-800">Newbie Rewards</span>
-                </div>
-                <ChevronRight className="w-4 h-4 text-slate-400" />
-              </button>
+              {/* Newbie Rewards hidden per user request */}
 
               {/* Common problem hidden per user request */}
 
-              {/* Online service */}
+              {/* Customer Support */}
               <button
                 type="button"
                 onClick={() => setActiveProfileModal('service')}
@@ -2795,28 +3212,14 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                   <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
                     <Headphones className="w-5 h-5" />
                   </div>
-                  <span className="font-bold text-sm text-slate-800">Online service</span>
+                  <span className="font-bold text-sm text-slate-800">Customer Support</span>
                 </div>
                 <ChevronRight className="w-4 h-4 text-slate-400" />
               </button>
 
               {/* Account security hidden per user request */}
 
-              {/* Telegram Channel */}
-              <a
-                href={config.telegramSupportUrl || 'https://t.me/RAZYPAYCUSTOMER'}
-                target="_blank"
-                rel="noreferrer"
-                className="w-full p-4 flex items-center justify-between hover:bg-slate-50 rounded-2xl transition-colors cursor-pointer text-left block"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center">
-                    <Send className="w-4 h-4" />
-                  </div>
-                  <span className="font-bold text-sm text-slate-800">Telegram Channel</span>
-                </div>
-                <ExternalLink className="w-4 h-4 text-slate-400" />
-              </a>
+              {/* Telegram Channel hidden per user request */}
             </div>
 
             {/* 6. Logout Button: Full-width Outlined Red Button */}
@@ -3036,7 +3439,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       </h4>
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed pl-8">
-                      Every plan has an automatic 6% commission plus configured bonuses included. When you click <strong className="text-white">Received</strong>, the full Final RP is credited to your wallet ledger upon verified settlement.
+                      Every plan has an automatic 9% commission plus configured bonuses included. When you click <strong className="text-white">Buy</strong>, the full Final RP is credited to your wallet ledger upon verified settlement.
                     </p>
                   </div>
 
@@ -3066,7 +3469,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       </h4>
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed pl-8">
-                      Tap <strong className="text-white">Online service</strong> to connect directly with our 24/7 official support team.
+                      Tap <strong className="text-white">Customer Support</strong> to connect directly with our 24/7 official support team.
                     </p>
                   </div>
                 </div>
@@ -3086,57 +3489,82 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               </div>
             )}
 
-            {/* Profile Modal: Online Service */}
+            {/* Profile Modal: Customer Support (Full Screen) */}
             {activeProfileModal === 'service' && (
-              <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-                <div className="w-full max-w-md bg-white rounded-3xl p-6 shadow-2xl text-slate-800 space-y-4">
-                  <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                    <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
-                      <Headphones className="w-5 h-5 text-emerald-600" />
-                      <span>Online service</span>
-                    </h3>
-                    <button type="button" onClick={() => setActiveProfileModal(null)} className="p-1 hover:bg-slate-100 rounded-full">
-                      <X className="w-5 h-5 text-slate-400" />
-                    </button>
+              <div className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col animate-in fade-in duration-200">
+                {/* Full Screen Top Header */}
+                <div className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-4 sm:px-6 py-4 flex items-center justify-between shadow-lg">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shadow-md shadow-emerald-500/10">
+                      <Headphones className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
+                        Customer Support
+                      </h3>
+                    </div>
                   </div>
-                  <div className="space-y-3 text-xs text-slate-600">
-                    {/* Telegram Option 1: Live Support Agent */}
-                    <a
-                      href={config.telegramSupportUrl || 'https://t.me/RAZYPAYCUSTOMER'}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="w-full p-4 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-xs flex items-center justify-between shadow-lg shadow-blue-600/25 transition-all group"
-                    >
-                      <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center text-white">
-                          <Send className="w-5 h-5 fill-white" />
-                        </div>
-                        <div className="text-left">
-                          <span className="block font-black text-sm text-white">24/7 Telegram Support</span>
-                          <span className="text-[11px] text-blue-100 font-normal">Live Agent Chat (@RAZYPAYCUSTOMER)</span>
-                        </div>
-                      </div>
-                      <ChevronRight className="w-5 h-5 text-white/80 group-hover:translate-x-1 transition-transform" />
-                    </a>
+                  <button
+                    type="button"
+                    onClick={() => setActiveProfileModal(null)}
+                    className="p-2.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-2xl transition-all cursor-pointer border border-slate-800"
+                    title="Close"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
 
-                    {/* Telegram Option 2: Official Channel / Helpdesk */}
-                    <a
-                      href="https://t.me/RAZYPAYCUSTOMER"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="w-full p-3.5 rounded-2xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-800 font-bold text-xs flex items-center justify-between transition-all group"
-                    >
-                      <div className="flex items-center gap-3">
-                        <div className="w-9 h-9 rounded-xl bg-blue-500/10 text-blue-600 flex items-center justify-center">
-                          <MessageCircle className="w-4 h-4" />
-                        </div>
-                        <div className="text-left">
-                          <span className="block font-bold text-xs text-slate-900">Official Telegram Channel</span>
-                          <span className="text-[10px] text-slate-500 font-normal">t.me/RAZYPAYCUSTOMER • Instant Updates</span>
-                        </div>
+                {/* Full Screen Scrollable Content Body */}
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 max-w-2xl mx-auto w-full space-y-4">
+                  {/* Telegram Option 1: Live Support Agent */}
+                  <a
+                    href={config.telegramSupportUrl || 'https://t.me/RAZYPAYCUSTOMER'}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="w-full p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-xs flex items-center justify-between shadow-lg shadow-blue-600/25 transition-all group"
+                  >
+                    <div className="flex items-center gap-3.5">
+                      <div className="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center text-white shrink-0">
+                        <Send className="w-5 h-5 fill-white" />
                       </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
-                    </a>
+                      <div className="text-left">
+                        <span className="block font-black text-sm sm:text-base text-white">24/7 Telegram Support</span>
+                        <span className="text-[11px] sm:text-xs text-blue-100 font-normal">Live Agent Chat (@RAZYPAYCUSTOMER)</span>
+                      </div>
+                    </div>
+                    <ChevronRight className="w-5 h-5 text-white/80 group-hover:translate-x-1 transition-transform shrink-0" />
+                  </a>
+
+                  {/* Telegram Option 2: Official Channel */}
+                  <a
+                    href="https://t.me/+F87Pjbs1nLExNjk5"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="w-full p-4 sm:p-5 rounded-2xl bg-slate-900 hover:bg-slate-800/90 border border-slate-800 text-slate-100 font-bold text-xs flex items-center justify-between transition-all group"
+                  >
+                    <div className="flex items-center gap-3.5">
+                      <div className="w-11 h-11 rounded-2xl bg-blue-500/15 border border-blue-500/30 text-blue-400 flex items-center justify-center shrink-0">
+                        <MessageCircle className="w-5 h-5" />
+                      </div>
+                      <div className="text-left">
+                        <span className="block font-bold text-sm text-white">Official Telegram Channel</span>
+                        <span className="text-[11px] text-slate-400 font-normal">Join Official Channel • Instant Updates</span>
+                      </div>
+                    </div>
+                    <ChevronRight className="w-5 h-5 text-slate-400 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                  </a>
+                </div>
+
+                {/* Sticky Bottom Action Bar */}
+                <div className="sticky bottom-0 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 p-4">
+                  <div className="max-w-2xl mx-auto w-full flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setActiveProfileModal(null)}
+                      className="flex-1 py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-black text-xs uppercase tracking-wider transition-all cursor-pointer active:scale-98"
+                    >
+                      Back to Profile
+                    </button>
                   </div>
                 </div>
               </div>
@@ -3188,18 +3616,18 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                   ) : (
                     /* List of Transactions */
                     <div className="space-y-3">
-                      <div className="flex items-center justify-between text-xs text-slate-400 px-1">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 px-1">
                         <span>All Transactions ({recentLedger.length})</span>
                         <span className="font-mono">Real-time Ledger</span>
                       </div>
                       {recentLedger.map((l) => (
                         <div
                           key={l.id}
-                          className="p-4 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 transition-all flex items-center justify-between gap-3 shadow-sm"
+                          className="p-3 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 transition-all flex items-center justify-between gap-2.5 shadow-sm overflow-hidden"
                         >
-                          <div className="flex items-center gap-3">
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
                             <div
-                              className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${
+                              className={`w-8 h-8 rounded-lg flex items-center justify-center font-bold text-[11px] shrink-0 ${
                                 l.amountPaise >= 0
                                   ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
                                   : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
@@ -3208,16 +3636,16 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                               {l.amountPaise >= 0 ? '+' : '-'}
                             </div>
                             <div className="min-w-0 flex-1">
-                              <span className="font-bold text-xs text-white block truncate">
+                              <span className="font-semibold text-[11px] leading-snug text-white block truncate">
                                 {l.description || l.entryType}
                               </span>
-                              <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                                <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                              <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                <span className="text-[8px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
                                   {l.entryType}
                                 </span>
                                 {l.createdAt && (
-                                  <span className="text-[10px] text-slate-400 font-mono">
-                                    {new Date(l.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                                  <span className="text-[9px] text-slate-400 font-mono">
+                                    {formatTxDateTime(l.createdAt)}
                                   </span>
                                 )}
                               </div>
@@ -3226,13 +3654,13 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
 
                           <div className="text-right shrink-0">
                             <span
-                              className={`font-mono text-sm font-black block ${
+                              className={`font-mono text-xs font-bold block ${
                                 l.amountPaise >= 0 ? 'text-emerald-400' : 'text-rose-400'
                               }`}
                             >
                               {l.amountPaise >= 0 ? '+' : ''}₹{(l.amountPaise / 100).toLocaleString('en-IN')}
                             </span>
-                            <span className="text-[10px] text-slate-400 font-mono">
+                            <span className="text-[9px] text-slate-400 font-mono">
                               Bal: ₹{(l.balanceAfterPaise / 100).toLocaleString('en-IN')}
                             </span>
                           </div>

@@ -278,8 +278,9 @@ export function App() {
 
       if (refCode) {
         localStorage.setItem('rush_pending_ref', refCode.trim().toUpperCase());
-        // If user is not logged in, trigger unified sign-in modal
+        // If user is not logged in, open dedicated Sign Up page
         if (!rushApi.getToken()) {
+          setRushAuthMode('register');
           setRushAuthOpen(true);
         }
       }
@@ -1137,9 +1138,11 @@ export function App() {
             config={rushPublicInfo.config}
             isLoggedIn={!!rushUser}
             onOpenLogin={() => {
+              setRushAuthMode('login');
               setRushAuthOpen(true);
             }}
             onOpenRegister={() => {
+              setRushAuthMode('register');
               setRushAuthOpen(true);
             }}
             onOpenDashboard={loadRushData}

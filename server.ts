@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
 import path from "path";
 import fs from "fs";
@@ -14,6 +15,16 @@ import {
 import { COMPREHENSIVE_PHONE_FLEET } from "./src/data/phoneFleet";
 import { financialStore } from "./src/lib/financialStore";
 import { saveUserToSupabase, isSupabaseConfigured } from "./src/lib/supabase";
+import {
+  isSunPayConfigured,
+  getSunPayConfigStatus,
+  createSunPayPayinOrder,
+  querySunPayPayinStatus,
+  submitSunPayUtr,
+  getSunPayMerchantBalance,
+  getSunPayPayinSummary,
+  listSunPayPayinOrders
+} from "./src/lib/sunpayGateway";
 
 // ============================================================================
 // DATA DIRECTORY & PERSISTENT DATABASE SETUP
@@ -627,7 +638,7 @@ app.get("/api/qr-settings", (_req: Request, res: Response) => {
 });
 
 // ============================================================================
-// BLADEPAY PAYMENT GATEWAY & WEBHOOK CONFIGURATION
+// SUNPAY / SILKPAY MERCHANT PAYMENT GATEWAY & WEBHOOK CONFIGURATION
 // ============================================================================
 
 // Helper: Convert INR to paise (1 INR = 100 paise)
@@ -640,8 +651,25 @@ function inrToPaise(value: number | string): number {
   return rupees * 100 + paise;
 }
 
-const BLADEPAY_BEARER_TOKEN = process.env.BLADEPAY_BEARER_TOKEN || "gw_bf2493d0211f8cf9e5b924809b6ab7408abba3be1a7ea37ad9471029e6f29aae";
-const BLADEPAY_PAYIN_URL = "https://api.bladepay.pro/merchant/api/payin/create";
+function resolvePublicHostUrl(req?: Request): string {
+  if (process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL.trim())) {
+    return process.env.APP_URL.trim().replace(/\/+$/, "");
+  }
+  if (req) {
+    const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol || "https";
+    const host = (req.headers["x-forwarded-host"] as string)?.split(",")[0]?.trim() || req.get("host");
+    if (host) return `${proto}://${host}`;
+  }
+  return "https://razypay.in";
+}
+
+function isVerifiedPaidAmount(orderInrPaise: number, gatewayActualInr?: number): boolean {
+  if (gatewayActualInr === undefined || !Number.isFinite(gatewayActualInr)) {
+    return true; // Gateway status did not return amount field; rely on orderNo match
+  }
+  const expectedInr = orderInrPaise / 100;
+  return gatewayActualInr >= expectedInr - 0.01;
+}
 
 // Public Health & Environment diagnostic endpoint
 app.get("/api/health", async (_req: Request, res: Response) => {
@@ -650,7 +678,8 @@ app.get("/api/health", async (_req: Request, res: Response) => {
     timestamp: new Date().toISOString(),
     environment: process.env.VERCEL ? "vercel-serverless" : process.env.NODE_ENV || "development",
     supabaseConfigured: isSupabaseConfigured(),
-    firestoreConfigured: true
+    firestoreConfigured: true,
+    paymentGatewayConfigured: isSunPayConfigured()
   });
 });
 
@@ -669,73 +698,61 @@ const welcomeHandler = (_req: Request, res: Response) => {
 app.get("/api/welcome", welcomeHandler);
 app.get("/welcome", welcomeHandler);
 
-// Endpoint to fetch public Gateway configuration
+// Public Gateway capability status (no secrets exposed)
 app.get("/api/payment-gateway/config", (_req: Request, res: Response) => {
+  const status = getSunPayConfigStatus();
   res.json({
     success: true,
-    provider: "BladePay",
+    provider: status.provider,
+    configured: status.configured,
     paymentLink: db.qrSettings.paymentLink || "",
-    gatewayType: "DIRECT_UPI",
-    status: "active"
+    gatewayType: status.configured ? "SUNPAY_MERCHANT_API" : "DIRECT_UPI",
+    status: status.configured ? "active" : "fallback_upi"
   });
 });
 
-// Create Payin Payment Request
-app.post("/api/payment-gateway/create-order", async (req: Request, res: Response) => {
+// Create Payin Payment Request (Authenticated User)
+app.post("/api/payment-gateway/create-order", requireRushUser, async (req: Request, res: Response) => {
   try {
+    const user = (req as any).rushUser;
     const { orderId, amount, customerPhone, customerName, customerEmail } = req.body;
-    if (!amount || Number(amount) <= 0) {
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
       return res.status(400).json({ error: "Valid amount is required for creating a payment" });
     }
 
-    const merchantOrderNo = orderId || `ORD${Date.now()}${crypto.randomBytes(4).toString("hex")}`;
-    const formattedAmount = Number(amount).toFixed(2);
+    const merchantOrderNo = String(orderId || `ORD-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`).trim();
+    const formattedAmount = numericAmount.toFixed(2);
     const moneyPaise = inrToPaise(formattedAmount);
-    const cleanPhone = (customerPhone || "9876543210").replace(/\D/g, "");
-
-    const hostUrl = process.env.APP_URL || "https://razypay.in";
+    const hostUrl = resolvePublicHostUrl(req);
     const notifyUrl = `${hostUrl}/api/payin-webhook`;
-    const returnUrl = `${hostUrl}/payment-success`;
+    const returnUrl = `${hostUrl}/?payment=success&orderId=${encodeURIComponent(merchantOrderNo)}`;
 
     let paymentUrl = db.qrSettings.paymentLink || "";
     let gatewayOrderNo = merchantOrderNo;
     let isLiveSuccess = false;
-    let providerUsed = "BladePay";
+    let providerUsed = "SunPay";
 
-    // Call BladePay Payin API
-    try {
-      const payinPayload = {
-        merchantOrderNo,
-        amount: formattedAmount,
-        currency: "INR",
-        payinName: customerName || "RAZY PAY Customer",
-        payinPhone: cleanPhone,
-        payinEmail: customerEmail || "support@razypay.network",
-        notifyUrl,
-        returnUrl
-      };
+    const payinResult = await createSunPayPayinOrder({
+      merchantOrderNo,
+      amountInr: numericAmount,
+      payinName: customerName || user?.profile?.fullName || "RAZY PAY Customer",
+      payinPhone: customerPhone || user?.profile?.mobile || "9876543210",
+      payinEmail: customerEmail || user?.profile?.email || "support@razypay.network",
+      notifyUrl,
+      returnUrl,
+      mark: "RAZY PAY Buy RP Collection"
+    });
 
-      const response = await fetch(BLADEPAY_PAYIN_URL, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${BLADEPAY_BEARER_TOKEN}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(payinPayload)
+    if (payinResult.success && payinResult.cashierUrl) {
+      paymentUrl = payinResult.cashierUrl;
+      gatewayOrderNo = payinResult.gatewayOrderNo || merchantOrderNo;
+      isLiveSuccess = true;
+      financialStore.attachGatewayPayinDetails(merchantOrderNo, {
+        gatewayOrderId: gatewayOrderNo,
+        cashierUrl: paymentUrl,
+        gatewayProvider: "SunPay"
       });
-
-      const json = await response.json().catch(() => null);
-      if (response.ok && json) {
-        const payUrl = json.data?.paymentUrl || json.data?.payUrl || json.paymentUrl || json.payUrl || json.data?.url;
-        if (payUrl) {
-          paymentUrl = payUrl;
-          isLiveSuccess = true;
-          providerUsed = "BladePay";
-          if (json.data?.orderNo || json.orderNo) gatewayOrderNo = json.data?.orderNo || json.orderNo;
-        }
-      }
-    } catch (bpErr: any) {
-      console.warn("BladePay API call note:", bpErr?.message || bpErr);
     }
 
     res.json({
@@ -743,6 +760,7 @@ app.post("/api/payment-gateway/create-order", async (req: Request, res: Response
       provider: providerUsed,
       merchantOrderNo,
       gatewayOrderNo,
+      cashierUrl: paymentUrl,
       paymentUrl,
       amount: formattedAmount,
       moneyPaise,
@@ -753,157 +771,170 @@ app.post("/api/payment-gateway/create-order", async (req: Request, res: Response
   }
 });
 
-// BladePay Payin Webhook / Callback endpoint (/api/payin-webhook)
-app.post(["/api/payin-webhook", "/api/payment-gateway/webhook"], (req: Request, res: Response) => {
+// SunPay / SilkPay Payin Webhook / Callback Receiver (/api/payin-webhook)
+// Performs server-to-server status verification before crediting any wallet balance
+// Responds with plain text "SUCCESS" (HTTP 200) per SunPay/SilkPay Merchant API spec
+app.post(["/api/payin-webhook", "/api/payment-gateway/webhook"], async (req: Request, res: Response) => {
   try {
     const payload = req.body || {};
-    
-    // BladePay JSON contract
-    const merchantOrderNo = payload.merchantOrderNo || payload.orderId || payload.client_txn_id;
+    const merchantOrderNo = String(payload.merchantOrderNo || payload.orderId || payload.client_txn_id || "").trim();
+    const gatewayOrderNo = String(payload.gatewayOrderNo || payload.channelOrderNo || "").trim();
     const orderStatus = String(payload.status || payload.orderStatus || "").toUpperCase();
-    const utr = payload.utr || payload.bankRefNo || payload.channelOrderNo || `UTR_${Date.now()}`;
-    const amount = payload.amount;
-
-    if (
+    const payinState = payload.payinState !== undefined && payload.payinState !== null ? Number(payload.payinState) : undefined;
+    const webhookIndicatesPaid =
+      payinState === 2 ||
       orderStatus === "SUCCESS" ||
       orderStatus === "PAID" ||
       orderStatus === "COMPLETED" ||
       payload.success === true ||
-      payload.status === "1"
-    ) {
-      if (merchantOrderNo) {
-        const allOrders = financialStore.getAllOrders();
-        const order = allOrders.find((o) => o.id === merchantOrderNo);
-        if (order && order.status !== "approved") {
-          financialStore.completeOrder(order.id, utr, payload.channelOrderNo || "BLADEPAY");
-        }
-      }
+      payload.status === "1";
 
-      logAudit("BLADEPAY_PAYIN_SUCCESS", `BladePay received ₹${amount || 0} for Order ${merchantOrderNo}. UTR: ${utr}`);
-
-      return res.status(200).json({ status: "SUCCESS", message: "Payin verified and wallet credited" });
+    if (!webhookIndicatesPaid || (!merchantOrderNo && !gatewayOrderNo)) {
+      return res.status(200).send("SUCCESS");
     }
 
-    res.status(200).json({ status: "IGNORED", message: "Payin status not in success state" });
+    const allOrders = financialStore.getAllOrders();
+    const order = allOrders.find(
+      (o) =>
+        (merchantOrderNo && o.id === merchantOrderNo) ||
+        (gatewayOrderNo && o.gatewayOrderId === gatewayOrderNo)
+    );
+
+    if (!order || order.status === "approved") {
+      return res.status(200).send("SUCCESS");
+    }
+
+    // Security safeguard: verify payment live server-to-server against SunPay Query API
+    // Never credit balances from an unverified inbound HTTP body alone
+    if (!isSunPayConfigured()) {
+      logAudit("SUNPAY_WEBHOOK_SKIPPED", `Webhook received for ${order.id} while gateway credentials are unconfigured.`);
+      return res.status(200).send("SUCCESS");
+    }
+
+    const liveCheck = await querySunPayPayinStatus(order.id);
+    const verifiedCheck =
+      liveCheck.isPaid || !order.gatewayOrderId
+        ? liveCheck
+        : await querySunPayPayinStatus(order.gatewayOrderId);
+
+    if (
+      verifiedCheck.isPaid &&
+      isVerifiedPaidAmount(order.inrAmountPaise, verifiedCheck.actualAmount ?? verifiedCheck.amount)
+    ) {
+      const verifiedUtr =
+        verifiedCheck.utr ||
+        payload.utr ||
+        payload.bankRefNo ||
+        verifiedCheck.gatewayOrderNo ||
+        gatewayOrderNo ||
+        `SUNPAY_${Date.now()}`;
+
+      financialStore.completeOrder(
+        order.id,
+        String(verifiedUtr),
+        verifiedCheck.gatewayOrderNo || gatewayOrderNo || "SUNPAY"
+      );
+      await financialStore.flushCloudSyncNow(1200).catch(() => {});
+
+      logAudit(
+        "SUNPAY_PAYIN_SUCCESS",
+        `SunPay verified ₹${(order.inrAmountPaise / 100).toFixed(2)} for Order ${order.id}. UTR: ${verifiedUtr}`
+      );
+    } else {
+      logAudit(
+        "SUNPAY_WEBHOOK_UNVERIFIED",
+        `Webhook for Order ${order.id} did not pass live server-to-server verification (state=${verifiedCheck.payinState ?? "unknown"}).`
+      );
+    }
+
+    return res.status(200).send("SUCCESS");
   } catch (err: any) {
-    res.status(500).json({ error: err.message || "Webhook processing error" });
+    console.error("Payin webhook error:", err?.message || err);
+    return res.status(500).send("ERROR");
   }
 });
 
-// Helper: Query BladePay Payin Status using Method 1 (POST query) & Method 2 (REST GET status)
-async function queryBladePayStatus(orderNo: string): Promise<{ success: boolean; isPaid: boolean; data?: any; raw?: any }> {
-  const cleanOrderNo = orderNo.trim();
-  
-  // Try Method 1: POST https://api.bladepay.pro/merchant/api/payin/query
+// Check payment status in real-time with automatic callback recovery (Authenticated User, ownership enforced)
+app.get("/api/payment-gateway/check-status/:orderNo", requireRushUser, async (req: Request, res: Response) => {
   try {
-    const postRes = await fetch("https://api.bladepay.pro/merchant/api/payin/query", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${BLADEPAY_BEARER_TOKEN}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ orderNo: cleanOrderNo })
-    });
-
-    if (postRes.ok) {
-      const json = await postRes.json();
-      const statusStr = String(json.data?.status || json.status || "").toUpperCase();
-      const isPaid = statusStr === "SUCCESS" || statusStr === "PAID" || statusStr === "COMPLETED" || json.success === true || json.status === "1";
-      return { success: true, isPaid, data: json.data || json, raw: json };
-    }
-  } catch (err) {
-    console.warn("BladePay Method 1 (POST query) attempt note:", err);
-  }
-
-  // Fallback to Method 2: GET https://api.bladepay.pro/merchant/api/payin/status/:orderNo
-  try {
-    const getRes = await fetch(`https://api.bladepay.pro/merchant/api/payin/status/${encodeURIComponent(cleanOrderNo)}`, {
-      method: "GET",
-      headers: {
-        "Authorization": `Bearer ${BLADEPAY_BEARER_TOKEN}`
-      }
-    });
-
-    if (getRes.ok) {
-      const json = await getRes.json();
-      const statusStr = String(json.data?.status || json.status || "").toUpperCase();
-      const isPaid = statusStr === "SUCCESS" || statusStr === "PAID" || statusStr === "COMPLETED" || json.success === true || json.status === "1";
-      return { success: true, isPaid, data: json.data || json, raw: json };
-    }
-  } catch (err) {
-    console.warn("BladePay Method 2 (GET status) attempt note:", err);
-  }
-
-  return { success: false, isPaid: false };
-}
-
-// Endpoint to check payment status in real-time and auto-credit order
-app.get("/api/payment-gateway/check-status/:orderNo", async (req: Request, res: Response) => {
-  try {
-    const { orderNo } = req.params;
+    const user = (req as any).rushUser;
+    const orderNo = String(req.params.orderNo || "").trim();
     if (!orderNo) {
       return res.status(400).json({ error: "Order number is required" });
     }
 
-    const queryResult = await queryBladePayStatus(orderNo);
-    const gatewayUsed = "BLADEPAY";
+    const order = financialStore.getAllOrders().find((o) => o.id === orderNo || o.gatewayOrderId === orderNo);
+    if (!order) {
+      return res.status(404).json({ error: "Order not found" });
+    }
+    if (order.userId !== user.profile.id) {
+      return res.status(403).json({ error: "Unauthorized order access" });
+    }
 
-    // If marked paid, automatically complete order in database
-    if (queryResult.isPaid) {
-      const allOrders = financialStore.getAllOrders();
-      const order = allOrders.find((o) => o.id === orderNo);
-      if (order && order.status !== "approved") {
-        const utr = queryResult.data?.trade_no || queryResult.data?.utr || queryResult.data?.bankRefNo || `BLADEPAY_UTR_${Date.now()}`;
-        financialStore.completeOrder(order.id, utr, queryResult.data?.channelOrderNo || gatewayUsed);
-        logAudit("GATEWAY_QUERY_PAID", `Order ${orderNo} auto-verified via BladePay query API. UTR: ${utr}`);
-      }
+    if (order.status === "approved") {
+      return res.json({
+        success: true,
+        orderNo: order.id,
+        isPaid: true,
+        order,
+        details: { status: "PAID", utr: order.utrNumber }
+      });
+    }
+
+    let queryResult = await querySunPayPayinStatus(order.id);
+    if (!queryResult.isPaid && order.gatewayOrderId && order.gatewayOrderId !== order.id) {
+      queryResult = await querySunPayPayinStatus(order.gatewayOrderId);
+    }
+
+    let updatedOrder = order;
+    if (
+      queryResult.isPaid &&
+      isVerifiedPaidAmount(order.inrAmountPaise, queryResult.actualAmount ?? queryResult.amount)
+    ) {
+      const utr = queryResult.utr || queryResult.gatewayOrderNo || `SUNPAY_UTR_${Date.now()}`;
+      updatedOrder = financialStore.completeOrder(order.id, String(utr), queryResult.gatewayOrderNo || "SUNPAY");
+      await financialStore.flushCloudSyncNow(1200).catch(() => {});
+      logAudit("GATEWAY_QUERY_PAID", `Order ${order.id} auto-verified via SunPay query API. UTR: ${utr}`);
     }
 
     res.json({
       success: true,
-      orderNo,
-      isPaid: queryResult.isPaid,
+      orderNo: order.id,
+      isPaid: updatedOrder.status === "approved",
+      order: updatedOrder,
       details: queryResult.data || null
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || "Failed to query BladePay payment status" });
+    res.status(500).json({ error: err.message || "Failed to query payment status" });
   }
 });
 
-// Endpoint to query BladePay Merchant Account Balance
-// GET https://api.bladepay.pro/merchant/api/balance
-app.get("/api/payment-gateway/balance", async (_req: Request, res: Response) => {
-  try {
-    const response = await fetch("https://api.bladepay.pro/merchant/api/balance", {
-      method: "GET",
-      headers: {
-        "Authorization": `Bearer ${BLADEPAY_BEARER_TOKEN}`,
-        "Content-Type": "application/json"
-      }
-    });
-
-    const json = await response.json().catch(() => null);
-
-    if (response.ok && json) {
-      return res.json({
-        success: true,
-        statusCode: response.status,
-        data: json.data || json
-      });
-    }
-
-    res.status(response.status || 500).json({
-      success: false,
-      statusCode: response.status,
-      error: json?.message || "Failed to fetch BladePay merchant balance",
-      details: json
-    });
-  } catch (err: any) {
-    res.status(500).json({
-      success: false,
-      error: err.message || "Network error fetching BladePay balance"
-    });
+// Admin-Only SunPay Merchant Account Balance, Payin Summary, and Payin List
+app.get("/api/payment-gateway/balance", requireAdmin, async (_req: Request, res: Response) => {
+  const result = await getSunPayMerchantBalance();
+  if (result.success) {
+    return res.json(result);
   }
+  return res.status(result.statusCode || 503).json(result);
+});
+
+app.get("/api/payment-gateway/summary", requireAdmin, async (_req: Request, res: Response) => {
+  const result = await getSunPayPayinSummary();
+  if (result.success) {
+    return res.json(result);
+  }
+  return res.status(503).json(result);
+});
+
+app.get("/api/payment-gateway/payin-list", requireAdmin, async (req: Request, res: Response) => {
+  const limit = Number(req.query.limit) || 20;
+  const offset = Number(req.query.offset) || 0;
+  const state = String(req.query.state || "all");
+  const result = await listSunPayPayinOrders(limit, offset, state);
+  if (result.success) {
+    return res.json(result);
+  }
+  return res.status(503).json(result);
 });
 
 // ============================================================================
@@ -1101,36 +1132,58 @@ function requireRushUser(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
-// 1. Register User
-app.post("/api/rush/auth/register", (req: Request, res: Response) => {
+// 1. Register New User (Dedicated Sign Up Endpoint)
+app.post("/api/rush/auth/register", async (req: Request, res: Response) => {
   try {
-    const { mobile, email, fullName, password, referralCode } = req.body;
+    const { mobile, fullName, password, referralCode, verificationToken, firestoreBackup } = req.body || {};
     if (!mobile || !password) {
       return res.status(400).json({ error: 'Mobile number and password are required.' });
     }
-    const cleanMobile = mobile.replace(/\D/g, '');
+    const cleanMobile = mobile.toString().trim().replace(/\D/g, '');
     if (cleanMobile.length < 10) {
       return res.status(400).json({ error: 'Please provide a valid 10-digit Indian mobile number.' });
     }
+    if (String(password).length < 4) {
+      return res.status(400).json({ error: 'Password must be at least 4 characters long.' });
+    }
+    if (!verificationToken || typeof verificationToken !== 'string') {
+      return res.status(401).json({ error: 'Secure Server Code verification is required before signing up.' });
+    }
+    financialStore.consumeServerVerificationToken(cleanMobile, verificationToken);
 
-    const assignedName = (fullName && fullName.trim()) ? fullName.trim() : `User ${cleanMobile.slice(-4)}`;
+    if (!financialStore.hasMobile(cleanMobile)) {
+      await financialStore.ensureMobileHydratedFromCloud(cleanMobile).catch(() => {});
+    }
 
-    const result = financialStore.registerUser({
+    const safeFullName =
+      typeof fullName === 'string' && fullName.trim()
+        ? fullName.trim().slice(0, 60)
+        : `User ${cleanMobile.slice(-4)}`;
+
+    const safeReferralCode =
+      typeof referralCode === 'string' && referralCode.trim()
+        ? referralCode.trim().toUpperCase().slice(0, 32)
+        : undefined;
+
+    const result = financialStore.loginOrRegisterUser({
       mobile: cleanMobile,
-      email: email || `${cleanMobile}@rushpay.network`,
-      fullName: assignedName,
-      password,
-      referralCode
+      password: String(password),
+      fullName: safeFullName,
+      referralCode: safeReferralCode,
+      firestoreBackup,
+      mode: 'register'
     });
+
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
 
     // Save registration details to Supabase backend table only if configured
     if (isSupabaseConfigured()) {
       saveUserToSupabase({
         id: result.user.id,
         mobile: cleanMobile,
-        email: email || `${cleanMobile}@rushpay.network`,
-        fullName: assignedName,
-        referralCode,
+        email: result.user.email,
+        fullName: result.user.fullName,
+        referralCode: result.user.referralCode,
         role: result.user.role,
         accountStatus: result.user.accountStatus,
         kycStatus: result.user.kycStatus,
@@ -1140,28 +1193,34 @@ app.post("/api/rush/auth/register", (req: Request, res: Response) => {
 
     res.status(201).json({
       success: true,
-      message: 'Account registered successfully',
+      message: 'Account created successfully',
       user: result.user,
       token: result.token,
-      syncVerifier: (result as any).syncVerifier,
+      isNewUser: true,
+      syncVerifier: result.syncVerifier,
       dashboardData: financialStore.getUserData(result.user.id)
     });
   } catch (err: any) {
-    const errorMsg = err?.message || 'Registration failed. Please check your credentials.';
+    const errorMsg = err?.message || 'Registration failed. Please check your details.';
     console.error(`[Server Registration Error]:`, errorMsg);
-    
-    // Explicitly handle duplicate mobile error with 409 Conflict
+
     if (errorMsg.includes('already exists')) {
-      return res.status(409).json({ error: 'An account with this mobile number already exists. Please Sign In.' });
+      return res.status(409).json({ error: 'An account with this mobile number already exists. Please Login.' });
+    }
+    if (errorMsg.includes('Secure Server Code')) {
+      return res.status(401).json({ error: errorMsg });
     }
 
     res.status(400).json({ error: errorMsg });
   }
 });
 
-// 1a. Check if mobile number exists on server (used before auto-registering to check Cloud Firestore backup if cold-started)
-app.get("/api/rush/auth/exists/:mobile", (req: Request, res: Response) => {
+// 1a. Check if mobile number exists on server (auto-checks Cloud Firestore if cold-started)
+app.get("/api/rush/auth/exists/:mobile", async (req: Request, res: Response) => {
   const cleanMobile = (req.params.mobile || '').toString().replace(/\D/g, '');
+  if (!financialStore.hasMobile(cleanMobile)) {
+    await financialStore.ensureMobileHydratedFromCloud(cleanMobile).catch(() => {});
+  }
   res.json({
     success: true,
     exists: financialStore.hasMobile(cleanMobile)
@@ -1204,10 +1263,10 @@ app.post("/api/rush/auth/verify-server-code", (req: Request, res: Response) => {
   }
 });
 
-// 2. Unified Sign In: Authenticate Existing User (with Firestore cold-start backup restore) or Auto-Register New User
-app.post("/api/rush/auth/login", (req: Request, res: Response) => {
+// 2. Dedicated Sign In: Authenticate Existing User (with Firestore cold-start backup restore)
+app.post("/api/rush/auth/login", async (req: Request, res: Response) => {
   try {
-    const { mobile, password, fullName, referralCode, verificationToken, firestoreBackup } = req.body;
+    const { mobile, password, verificationToken, firestoreBackup } = req.body || {};
     if (!mobile || !password) {
       return res.status(400).json({ error: 'Mobile number and password are required.' });
     }
@@ -1222,42 +1281,36 @@ app.post("/api/rush/auth/login", (req: Request, res: Response) => {
     }
     financialStore.consumeServerVerificationToken(cleanMobile, verificationToken);
 
+    // Ensure server checks Cloud Firestore if this mobile isn't in local memory yet
+    if (!financialStore.hasMobile(cleanMobile)) {
+      await financialStore.ensureMobileHydratedFromCloud(cleanMobile).catch(() => {});
+    }
+
     const result = financialStore.loginOrRegisterUser({
       mobile: cleanMobile,
       password: password.toString(),
-      fullName,
-      referralCode,
-      firestoreBackup
+      firestoreBackup,
+      mode: 'login'
     });
 
-    // If new user was created and Supabase is configured, record in Supabase
-    if (result.isNewUser && isSupabaseConfigured()) {
-      saveUserToSupabase({
-        id: result.user.id,
-        mobile: cleanMobile,
-        email: result.user.email,
-        fullName: result.user.fullName,
-        referralCode: result.user.referralCode,
-        role: result.user.role,
-        accountStatus: result.user.accountStatus,
-        kycStatus: result.user.kycStatus,
-        createdAt: result.user.createdAt
-      }).catch(() => {});
-    }
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
 
     const dashboardData = financialStore.getUserData(result.user.id);
 
     res.json({
       success: true,
-      message: result.isNewUser ? 'Account created and signed in successfully' : 'Signed in successfully',
+      message: 'Signed in successfully',
       user: result.user,
       token: result.token,
-      isNewUser: result.isNewUser,
+      isNewUser: false,
       syncVerifier: result.syncVerifier,
       dashboardData
     });
   } catch (err: any) {
     const errorMsg = err?.message || 'Authentication failed. Please verify your credentials.';
+    if (errorMsg.includes('No account found')) {
+      return res.status(404).json({ error: errorMsg });
+    }
     const isCredentialsError =
       errorMsg.includes('Incorrect password') ||
       errorMsg.includes('Invalid credentials') ||
@@ -1318,6 +1371,62 @@ app.post("/api/rush/user/pin", requireRushUser, (req: Request, res: Response) =>
   }
 });
 
+// 5.2 Update User Profile Username (Permanently Saved on Backend Server)
+const handleUpdateRushProfile = (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const { fullName, username } = req.body || {};
+    const targetName = typeof fullName === 'string' ? fullName : typeof username === 'string' ? username : '';
+    const updatedProfile = financialStore.updateUserProfile(user.profile.id, { fullName: targetName });
+
+    if (isSupabaseConfigured()) {
+      saveUserToSupabase({
+        id: updatedProfile.id,
+        mobile: updatedProfile.mobile,
+        email: updatedProfile.email,
+        fullName: updatedProfile.fullName,
+        referralCode: updatedProfile.referralCode,
+        role: updatedProfile.role,
+        accountStatus: updatedProfile.accountStatus,
+        kycStatus: updatedProfile.kycStatus,
+        createdAt: updatedProfile.createdAt
+      }).catch(() => {});
+    }
+
+    res.json({
+      success: true,
+      message: 'Username updated and saved successfully!',
+      profile: updatedProfile
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to update username' });
+  }
+};
+app.put("/api/rush/user/profile", requireRushUser, handleUpdateRushProfile);
+app.post("/api/rush/user/profile", requireRushUser, handleUpdateRushProfile);
+
+// 5.3 Apply One-Time Referral Code inside My Team (Permanently Saved on Server & Firestore)
+app.post("/api/rush/user/apply-referral", requireRushUser, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const { referralCode } = req.body || {};
+    const result = financialStore.applyReferralCode(user.profile.id, String(referralCode || ''));
+
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
+
+    res.json({
+      success: true,
+      message: `Referral code ${result.referrerCode} applied successfully!`,
+      profile: result.profile,
+      referrerName: result.referrerName,
+      referrerCode: result.referrerCode,
+      rewardPaise: result.rewardPaise
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to apply referral code' });
+  }
+});
+
 // 5.5 Update User Settlement UPI ID, Bank Account & Saved Wallets List
 app.post("/api/rush/user/wallet-settings", requireRushUser, (req: Request, res: Response) => {
   try {
@@ -1356,27 +1465,60 @@ app.delete("/api/rush/user/wallet-settings/:walletId", requireRushUser, (req: Re
   }
 });
 
-// 6. Create Buy Order (INR -> Units)
-app.post("/api/rush/orders/buy", requireRushUser, (req: Request, res: Response) => {
+// 6. Create Buy Order (INR -> Units) + Auto-Generate SunPay Cashier Payin Link
+app.post("/api/rush/orders/buy", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const { amountInr, paymentMethod, notes, planLevel } = req.body;
-    if (!amountInr || Number(amountInr) <= 0) {
+    const numericAmount = Number(amountInr);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
       return res.status(400).json({ error: 'Valid purchase amount in INR is required.' });
     }
 
-    const order = financialStore.createBuyOrder({
+    let order = financialStore.createBuyOrder({
       userId: user.profile.id,
-      inrAmountPaise: Math.round(Number(amountInr) * 100),
+      inrAmountPaise: Math.round(numericAmount * 100),
       paymentMethod: paymentMethod || 'upi_qr',
       notes,
       planLevel
     });
 
+    // If SunPay / SilkPay Merchant API is configured, generate live cashier URL immediately
+    if (isSunPayConfigured()) {
+      const hostUrl = resolvePublicHostUrl(req);
+      const payinRes = await createSunPayPayinOrder({
+        merchantOrderNo: order.id,
+        amountInr: numericAmount,
+        payinName: user.profile.fullName || 'RAZY PAY User',
+        payinPhone: user.profile.mobile || '9876543210',
+        payinEmail: user.profile.email || 'support@razypay.network',
+        notifyUrl: `${hostUrl}/api/payin-webhook`,
+        returnUrl: `${hostUrl}/?payment=success&orderId=${encodeURIComponent(order.id)}`,
+        mark: `RAZY PAY Buy RP (${planLevel || 'L1'})`
+      });
+
+      if (payinRes.success && (payinRes.cashierUrl || payinRes.upiIntentUrl)) {
+        const updated = financialStore.attachGatewayPayinDetails(order.id, {
+          gatewayOrderId: payinRes.gatewayOrderNo || order.id,
+          cashierUrl: payinRes.cashierUrl,
+          upiIntentUrl: payinRes.upiIntentUrl,
+          upiApps: payinRes.upiApps,
+          gatewayProvider: 'SilkPay'
+        });
+        if (updated) order = updated;
+      }
+    }
+
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
+
     res.status(201).json({
       success: true,
-      message: 'Buy order created successfully',
+      message: order.cashierUrl || order.upiIntentUrl
+        ? 'Order created with live SilkPay UPI checkout!'
+        : 'Buy order created successfully',
       order,
+      gatewayConfigured: isSunPayConfigured(),
+      gatewayActive: Boolean(order.cashierUrl || order.upiIntentUrl),
       serverNow: new Date().toISOString()
     });
   } catch (err: any) {
@@ -1399,18 +1541,122 @@ app.post("/api/rush/orders/:id/expire", requireRushUser, (req: Request, res: Res
   }
 });
 
-// 7. Submit Buy Order UTR for Admin Verification (Amount credited only after admin approval)
-app.post("/api/rush/orders/:id/confirm-payment", requireRushUser, (req: Request, res: Response) => {
+// 6.8 Check SunPay Payin Status & Automatic Callback Recovery (User Ownership Verified)
+app.post("/api/rush/orders/:id/check-gateway-status", requireRushUser, async (req: Request, res: Response) => {
   try {
+    const user = (req as any).rushUser;
+    const order = financialStore.getOrderById(req.params.id);
+    if (!order) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+    if (order.userId !== user.profile.id) {
+      return res.status(403).json({ error: 'Unauthorized order access' });
+    }
+    if (order.status === 'approved') {
+      return res.json({
+        success: true,
+        isPaid: true,
+        autoApproved: true,
+        order,
+        message: 'Payment already confirmed and credited to your wallet!'
+      });
+    }
+    if (!isSunPayConfigured()) {
+      return res.json({
+        success: true,
+        isPaid: false,
+        autoApproved: false,
+        order,
+        status: order.status,
+        message: 'Payment is awaiting verification.'
+      });
+    }
+
+    let queryResult = await querySunPayPayinStatus(order.id);
+    if (!queryResult.isPaid && order.gatewayOrderId && order.gatewayOrderId !== order.id) {
+      queryResult = await querySunPayPayinStatus(order.gatewayOrderId);
+    }
+
+    if (
+      queryResult.isPaid &&
+      isVerifiedPaidAmount(order.inrAmountPaise, queryResult.actualAmount ?? queryResult.amount)
+    ) {
+      const verifiedUtr = queryResult.utr || queryResult.gatewayOrderNo || `SUNPAY_${Date.now()}`;
+      const completedOrder = financialStore.completeOrder(
+        order.id,
+        String(verifiedUtr),
+        queryResult.gatewayOrderNo || 'SUNPAY'
+      );
+      await financialStore.flushCloudSyncNow(1200).catch(() => {});
+      return res.json({
+        success: true,
+        isPaid: true,
+        autoApproved: true,
+        order: completedOrder,
+        message: `🎉 Payment verified automatically via Gateway! Wallet credited with +9% bonus.`
+      });
+    }
+
+    res.json({
+      success: true,
+      isPaid: false,
+      autoApproved: false,
+      status: queryResult.status || order.status,
+      payinState: queryResult.payinState,
+      order,
+      message: 'Payment not confirmed yet. Complete payment on the cashier page or submit your 12-digit UTR.'
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to check gateway payment status' });
+  }
+});
+
+// 7. Submit Buy Order UTR (Forwards UTR to SunPay Gateway for reconciliation + Admin fallback)
+app.post("/api/rush/orders/:id/confirm-payment", requireRushUser, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
     const { utr, paymentRef, gatewayPaymentId, referenceNumber, paymentProofUrl } = req.body;
     const resolvedUtr = (utr || paymentRef || gatewayPaymentId || referenceNumber || '').toString().trim();
     if (!resolvedUtr) {
       return res.status(400).json({ error: 'Payment reference or UTR is required.' });
     }
-    const order = financialStore.submitOrderUtr(req.params.id, resolvedUtr, paymentProofUrl);
+
+    let order = financialStore.submitOrderUtr(req.params.id, resolvedUtr, paymentProofUrl, user.profile.id);
+    let autoApproved = order.status === 'approved';
+
+    // Forward UTR to SunPay / SilkPay Gateway (/merchant/api/payin/utr/submit) & check live settlement
+    if (!autoApproved && isSunPayConfigured()) {
+      await submitSunPayUtr(order.id, resolvedUtr).catch(() => {});
+      const statusCheck = await querySunPayPayinStatus(order.id).catch(() => ({
+        success: false,
+        isPaid: false,
+        status: 'PENDING',
+        actualAmount: undefined,
+        amount: undefined,
+        utr: undefined,
+        gatewayOrderNo: undefined
+      }));
+
+      if (
+        statusCheck.isPaid &&
+        isVerifiedPaidAmount(order.inrAmountPaise, statusCheck.actualAmount ?? statusCheck.amount)
+      ) {
+        order = financialStore.completeOrder(
+          order.id,
+          String(statusCheck.utr || resolvedUtr),
+          statusCheck.gatewayOrderNo || 'SUNPAY'
+        );
+        autoApproved = true;
+      }
+    }
+
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({
       success: true,
-      message: 'UTR submitted successfully! Order is under admin verification. Balance will be credited upon approval.',
+      autoApproved,
+      message: autoApproved
+        ? '🎉 Payment verified automatically via Gateway! Balance credited to your wallet.'
+        : 'UTR submitted successfully! Order is under verification. Balance will be credited upon confirmation.',
       order
     });
   } catch (err: any) {
@@ -1419,7 +1665,7 @@ app.post("/api/rush/orders/:id/confirm-payment", requireRushUser, (req: Request,
 });
 
 // 8. Create Sell / Withdrawal Request (Atomic Reservation with PIN)
-app.post("/api/rush/withdrawals/create", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/withdrawals/create", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const { unitsToSell, payoutMethod, destinationAccount, pin } = req.body;
@@ -1442,6 +1688,8 @@ app.post("/api/rush/withdrawals/create", requireRushUser, (req: Request, res: Re
       pin: String(pin)
     });
 
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
+
     res.status(201).json({
       success: true,
       message: 'Withdrawal request created and funds placed in escrow review.',
@@ -1453,7 +1701,7 @@ app.post("/api/rush/withdrawals/create", requireRushUser, (req: Request, res: Re
 });
 
 // 8.1 Quick Request Withdrawal from Saved Wallet (Amount > 100 and < Balance, 7-Min Timer -> Fail)
-app.post("/api/rush/withdrawals/quick-request", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/withdrawals/quick-request", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const { amountInr, payoutMethod, destinationAccount } = req.body;
@@ -1471,6 +1719,8 @@ app.post("/api/rush/withdrawals/quick-request", requireRushUser, (req: Request, 
       payoutMethod: payoutMethod || 'upi',
       destinationAccount
     });
+
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
 
     res.status(201).json({
       success: true,
@@ -1525,19 +1775,40 @@ app.get("/api/rush/user/task", requireRushUser, (req: Request, res: Response) =>
   }
 });
 
-app.post("/api/rush/user/task/claim", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/user/task/claim", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
+    const rawDay = req.body?.day;
+    if (rawDay !== undefined && rawDay !== null && rawDay !== '') {
+      const dayNum = Number(rawDay);
+      if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > 7) {
+        res.status(400).json({ error: 'Invalid task day. Must be between Day 1 and Day 7.' });
+        return;
+      }
+      const result = financialStore.claimDailyTaskReward(user.profile.id, dayNum);
+      await financialStore.flushCloudSyncNow(1200).catch(() => {});
+      res.json({
+        success: true,
+        day: dayNum,
+        message: `🎉 Day ${dayNum} Reward (₹100) credited to your wallet balance!`,
+        rewardPaise: result.rewardPaise,
+        newBalancePaise: result.newBalancePaise,
+        taskProgress: result.taskProgress
+      });
+      return;
+    }
+
     const result = financialStore.claimSevenDayTaskReward(user.profile.id);
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
     res.json({
       success: true,
-      message: '🎉 ₹700 7-Day Task Reward (₹100/day) credited to your wallet balance!',
+      message: `🎉 ₹${Math.round(result.rewardPaise / 100)} Task Reward credited to your wallet balance!`,
       rewardPaise: result.rewardPaise,
       newBalancePaise: result.newBalancePaise,
       taskProgress: result.taskProgress
     });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to claim 7-day task reward' });
+    res.status(400).json({ error: err.message || 'Failed to claim task reward' });
   }
 });
 
@@ -1625,13 +1896,81 @@ app.get(["/api/rush/public/info", "/api/rush/public-info"], (_req: Request, res:
   });
 });
 
+// 9b. Android APK Download Discovery & Stream Endpoints
+function resolveApkSource(): { type: 'file'; filePath: string; filename: string } | { type: 'url'; url: string; filename: string } | null {
+  const candidateDirs = [
+    path.join(process.cwd(), 'public'),
+    path.join(process.cwd(), 'public', 'assets', 'aistudio')
+  ];
+
+  for (const dir of candidateDirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const entries = fs.readdirSync(dir);
+      const apkFile = entries.find((name) => name.toLowerCase().endsWith('.apk'));
+      if (apkFile) {
+        const safePath = path.join(dir, path.basename(apkFile));
+        if (fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
+          return { type: 'file', filePath: safePath, filename: 'RAZY-PAY.apk' };
+        }
+      }
+    } catch {
+      // ignore read errors
+    }
+  }
+
+  const envUrl = (process.env.APK_DOWNLOAD_URL || process.env.RAZY_APK_URL || '').trim();
+  if (envUrl) {
+    try {
+      const parsed = new URL(envUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return { type: 'url', url: parsed.toString(), filename: 'RAZY-PAY.apk' };
+      }
+    } catch {
+      // invalid URL ignored
+    }
+  }
+
+  return null;
+}
+
+app.get("/api/app/apk-info", (_req: Request, res: Response) => {
+  const source = resolveApkSource();
+  res.json({
+    success: true,
+    available: Boolean(source),
+    source: source ? source.type : 'none',
+    filename: source ? source.filename : 'RAZY-PAY.apk',
+    downloadUrl: '/api/download-apk'
+  });
+});
+
+app.get("/api/download-apk", (_req: Request, res: Response) => {
+  const source = resolveApkSource();
+  if (!source) {
+    return res.status(404).json({
+      success: false,
+      error: 'Android APK file is not uploaded yet.'
+    });
+  }
+
+  if (source.type === 'file') {
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', `attachment; filename="${source.filename}"`);
+    return res.sendFile(source.filePath);
+  }
+
+  return res.redirect(302, source.url);
+});
+
 // ============================================================================
 // RAZY PAY COMPREHENSIVE ADMIN OPERATIONS SUITE
 // ============================================================================
 
 // 1. Dashboard Overview with Key Metrics & Charts
-app.get("/api/rush/admin/dashboard", requireAdmin, (_req: Request, res: Response) => {
+app.get("/api/rush/admin/dashboard", requireAdmin, async (_req: Request, res: Response) => {
   try {
+    await financialStore.hydrateAllFromCloud(false).catch(() => {});
     const data = financialStore.getComprehensiveAdminOverview();
     res.json({ success: true, data });
   } catch (err: any) {
@@ -1654,8 +1993,9 @@ app.get("/api/rush/admin/overview", requireAdmin, (_req: Request, res: Response)
 });
 
 // 2. User Management: Get All Users
-app.get("/api/rush/admin/users", requireAdmin, (_req: Request, res: Response) => {
+app.get("/api/rush/admin/users", requireAdmin, async (_req: Request, res: Response) => {
   try {
+    await financialStore.hydrateAllFromCloud(false).catch(() => {});
     const users = financialStore.getAllUsers();
     res.json({ success: true, users });
   } catch (err: any) {
@@ -1664,21 +2004,47 @@ app.get("/api/rush/admin/users", requireAdmin, (_req: Request, res: Response) =>
 });
 
 // User Management: Update User Account Status (Active / Suspended / Blocked)
-app.put("/api/rush/admin/users/:id/status", requireAdmin, (req: Request, res: Response) => {
+app.put("/api/rush/admin/users/:id/status", requireAdmin, async (req: Request, res: Response) => {
   try {
     const { status, reason, adminName } = req.body;
     if (!status || !['active', 'suspended', 'blocked'].includes(status)) {
       return res.status(400).json({ error: 'Valid status (active, suspended, blocked) required' });
     }
     const updated = financialStore.updateUserStatus(req.params.id, status, reason, adminName || 'SuperAdmin');
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({ success: true, profile: updated });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to update user status' });
   }
 });
 
+// User Management: Change User Password (Admin Override)
+app.put("/api/rush/admin/users/:id/password", requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const { newPassword, adminName } = req.body || {};
+    if (typeof newPassword !== 'string' || newPassword.length < 4) {
+      return res.status(400).json({ error: 'Password must be at least 4 characters long' });
+    }
+    const result = financialStore.adminChangeUserPassword(
+      req.params.id,
+      newPassword,
+      adminName || 'SuperAdmin'
+    );
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
+    res.json({
+      success: true,
+      message: 'User password updated successfully',
+      profile: result.profile,
+      syncVerifier: result.syncVerifier,
+      userSnapshot: financialStore.getUserData(req.params.id)
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to update user password' });
+  }
+});
+
 // User Management: Manually Adjust Wallet Balance with Audit Log
-app.post("/api/rush/admin/users/:id/adjust-wallet", requireAdmin, (req: Request, res: Response) => {
+app.post("/api/rush/admin/users/:id/adjust-wallet", requireAdmin, async (req: Request, res: Response) => {
   try {
     const { deltaPaise, reason, adminName } = req.body;
     if (deltaPaise === undefined || deltaPaise === null || typeof deltaPaise !== 'number' || deltaPaise === 0) {
@@ -1688,6 +2054,7 @@ app.post("/api/rush/admin/users/:id/adjust-wallet", requireAdmin, (req: Request,
       return res.status(400).json({ error: 'Adjustment reason is required for immutable audit compliance' });
     }
     const result = financialStore.adjustUserWallet(req.params.id, deltaPaise, reason.trim(), adminName || 'SuperAdmin');
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({ success: true, ...result, userSnapshot: financialStore.getUserData(req.params.id) });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to adjust user wallet' });
@@ -1695,8 +2062,9 @@ app.post("/api/rush/admin/users/:id/adjust-wallet", requireAdmin, (req: Request,
 });
 
 // 3. Buy RP Management: View all Buy Orders
-app.get("/api/rush/admin/buy-orders", requireAdmin, (_req: Request, res: Response) => {
+app.get("/api/rush/admin/buy-orders", requireAdmin, async (_req: Request, res: Response) => {
   try {
+    await financialStore.hydrateAllFromCloud(false).catch(() => {});
     const orders = financialStore.getAllBuyOrders();
     res.json({ success: true, orders });
   } catch (err: any) {
@@ -1705,10 +2073,11 @@ app.get("/api/rush/admin/buy-orders", requireAdmin, (_req: Request, res: Respons
 });
 
 // Buy RP Management: Approve Order & Credit Wallet Automatically
-app.post("/api/rush/admin/buy-orders/:id/approve", requireAdmin, (req: Request, res: Response) => {
+app.post("/api/rush/admin/buy-orders/:id/approve", requireAdmin, async (req: Request, res: Response) => {
   try {
     const { utr, adminName } = req.body;
     const order = financialStore.approveBuyOrder(req.params.id, utr, adminName || 'SuperAdmin');
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({
       success: true,
       message: 'Buy RP order approved and wallet credited',
@@ -1721,10 +2090,11 @@ app.post("/api/rush/admin/buy-orders/:id/approve", requireAdmin, (req: Request, 
 });
 
 // Buy RP Management: Reject Order
-app.post("/api/rush/admin/buy-orders/:id/reject", requireAdmin, (req: Request, res: Response) => {
+app.post("/api/rush/admin/buy-orders/:id/reject", requireAdmin, async (req: Request, res: Response) => {
   try {
     const { reason, adminName } = req.body;
     const order = financialStore.rejectBuyOrder(req.params.id, reason || 'Payment unverified', adminName || 'SuperAdmin');
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({ success: true, message: 'Buy RP order rejected', order });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to reject buy order' });
@@ -1732,8 +2102,9 @@ app.post("/api/rush/admin/buy-orders/:id/reject", requireAdmin, (req: Request, r
 });
 
 // 4. Sell RP Management: View all Sell Requests
-app.get("/api/rush/admin/sell-orders", requireAdmin, (_req: Request, res: Response) => {
+app.get("/api/rush/admin/sell-orders", requireAdmin, async (_req: Request, res: Response) => {
   try {
+    await financialStore.hydrateAllFromCloud(false).catch(() => {});
     const withdrawals = financialStore.getAllWithdrawals();
     res.json({ success: true, withdrawals });
   } catch (err: any) {
@@ -1742,13 +2113,14 @@ app.get("/api/rush/admin/sell-orders", requireAdmin, (_req: Request, res: Respon
 });
 
 // Sell RP Management: Process / Approve / Fail / Reject Payouts
-app.post("/api/rush/admin/sell-orders/:id/process", requireAdmin, (req: Request, res: Response) => {
+app.post("/api/rush/admin/sell-orders/:id/process", requireAdmin, async (req: Request, res: Response) => {
   try {
     const { status, reason, providerRef, adminName } = req.body;
     if (!status || !['processing', 'completed', 'failed', 'rejected'].includes(status)) {
       return res.status(400).json({ error: 'Status must be processing, completed, failed or rejected' });
     }
     const withdrawal = financialStore.processWithdrawal(req.params.id, status, reason, providerRef, adminName || 'SuperAdmin');
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({
       success: true,
       message: `Sell RP request set to ${status}`,

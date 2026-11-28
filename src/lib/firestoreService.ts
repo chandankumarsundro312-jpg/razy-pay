@@ -32,6 +32,19 @@ export function handleFirestoreError(error: unknown, op: OperationType, path: st
   console.warn(`Firestore operation ${op} at ${path} note:`, error);
 }
 
+function stripUndefinedDeep<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.filter((item) => item !== undefined).map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(value as Record<string, any>)) {
+    if (v === undefined) continue;
+    clean[k] = stripUndefinedDeep(v);
+  }
+  return clean as T;
+}
+
 // Phones
 export async function syncPhoneToFirestore(phone: PhoneListing): Promise<void> {
   try {
@@ -130,7 +143,7 @@ export async function syncUserToFirestore(
       payload.verifierHash = extra.verifierHash;
     }
 
-    await setDoc(doc(db, 'users', userId), payload, { merge: true });
+    await setDoc(doc(db, 'users', userId), stripUndefinedDeep(payload), { merge: true });
 
     if (cleanMobile.length >= 10) {
       const credPayload: Record<string, any> = {
@@ -144,7 +157,7 @@ export async function syncUserToFirestore(
         credPayload.verifierSalt = extra.verifierSalt;
         credPayload.verifierHash = extra.verifierHash;
       }
-      await setDoc(doc(db, 'user_credentials', cleanMobile), credPayload, { merge: true });
+      await setDoc(doc(db, 'user_credentials', cleanMobile), stripUndefinedDeep(credPayload), { merge: true });
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${userRecord?.profile?.id}`);
@@ -267,7 +280,7 @@ export async function fetchFullUserBackupFromFirestoreByMobile(mobile: string): 
 export async function syncOrderToFirestore(order: any): Promise<void> {
   try {
     if (!db || !order || !order.id) return;
-    await setDoc(doc(db, 'orders', order.id), order, { merge: true });
+    await setDoc(doc(db, 'orders', order.id), stripUndefinedDeep(order), { merge: true });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `orders/${order?.id}`);
   }
@@ -277,7 +290,7 @@ export async function syncOrderToFirestore(order: any): Promise<void> {
 export async function syncWithdrawalToFirestore(withdrawal: any): Promise<void> {
   try {
     if (!db || !withdrawal || !withdrawal.id) return;
-    await setDoc(doc(db, 'withdrawals', withdrawal.id), withdrawal, { merge: true });
+    await setDoc(doc(db, 'withdrawals', withdrawal.id), stripUndefinedDeep(withdrawal), { merge: true });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `withdrawals/${withdrawal?.id}`);
   }
@@ -287,7 +300,7 @@ export async function syncWithdrawalToFirestore(withdrawal: any): Promise<void> 
 export async function syncLedgerToFirestore(ledgerEntry: any): Promise<void> {
   try {
     if (!db || !ledgerEntry || !ledgerEntry.id) return;
-    await setDoc(doc(db, 'ledger', ledgerEntry.id), ledgerEntry, { merge: true });
+    await setDoc(doc(db, 'ledger', ledgerEntry.id), stripUndefinedDeep(ledgerEntry), { merge: true });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `ledger/${ledgerEntry?.id}`);
   }

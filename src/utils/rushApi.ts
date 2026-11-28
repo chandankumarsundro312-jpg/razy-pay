@@ -108,12 +108,17 @@ export const rushApi = {
     email?: string;
     password: string;
     referralCode?: string;
+    verificationToken?: string;
+    firestoreBackup?: any;
   }) {
     const res = await this.request<{
       success: boolean;
       user: UserProfile;
       token: string;
       message: string;
+      isNewUser?: boolean;
+      syncVerifier?: { verifierSalt: string; verifierHash: string };
+      dashboardData?: any;
     }>('/api/rush/auth/register', {
       method: 'POST',
       body: JSON.stringify(params)
@@ -270,6 +275,52 @@ export const rushApi = {
     });
   },
 
+  // Update Profile Username Permanently on Server
+  async updateProfile(params: { fullName: string }): Promise<{ success: boolean; message: string; profile: UserProfile }> {
+    const res = await this.request<{ success: boolean; message: string; profile: UserProfile }>('/api/rush/user/profile', {
+      method: 'PUT',
+      body: JSON.stringify(params)
+    });
+    if (res?.profile) {
+      try {
+        localStorage.setItem(USER_KEY, JSON.stringify(res.profile));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return res;
+  },
+
+  // Apply One-Time Referral Code inside My Team
+  async applyReferralCode(referralCode: string): Promise<{
+    success: boolean;
+    message: string;
+    profile: UserProfile;
+    referrerName?: string;
+    referrerCode?: string;
+    rewardPaise?: number;
+  }> {
+    const res = await this.request<{
+      success: boolean;
+      message: string;
+      profile: UserProfile;
+      referrerName?: string;
+      referrerCode?: string;
+      rewardPaise?: number;
+    }>('/api/rush/user/apply-referral', {
+      method: 'POST',
+      body: JSON.stringify({ referralCode })
+    });
+    if (res?.profile) {
+      try {
+        localStorage.setItem(USER_KEY, JSON.stringify(res.profile));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return res;
+  },
+
   // Save Settlement Wallet / UPI ID / Multi-Wallet List Permanently
   async saveWalletSettings(params: {
     upiId?: string;
@@ -314,10 +365,23 @@ export const rushApi = {
     });
   },
 
+  async checkOrderGatewayStatus(orderId: string): Promise<{
+    success: boolean;
+    isPaid: boolean;
+    autoApproved?: boolean;
+    status?: string;
+    order: BuyOrder;
+    message?: string;
+  }> {
+    return this.request(`/api/rush/orders/${orderId}/check-gateway-status`, {
+      method: 'POST'
+    });
+  },
+
   async confirmOrderPayment(
     orderId: string,
     params: { paymentRef: string; gatewayPaymentId?: string }
-  ): Promise<{ success: boolean; order: BuyOrder; message: string }> {
+  ): Promise<{ success: boolean; autoApproved?: boolean; order: BuyOrder; message: string }> {
     return this.request(`/api/rush/orders/${orderId}/confirm-payment`, {
       method: 'POST',
       body: JSON.stringify(params)
@@ -380,15 +444,17 @@ export const rushApi = {
     return this.request('/api/rush/user/task');
   },
 
-  async claimTaskReward(): Promise<{
+  async claimTaskReward(day?: number): Promise<{
     success: boolean;
+    day?: number;
     message: string;
     rewardPaise: number;
     newBalancePaise: number;
     taskProgress: TaskProgressStatus;
   }> {
     return this.request('/api/rush/user/task/claim', {
-      method: 'POST'
+      method: 'POST',
+      body: JSON.stringify(typeof day === 'number' ? { day } : {})
     });
   },
 
@@ -526,6 +592,19 @@ export const rushApi = {
     return this.adminRequest<{ success: boolean; profile: any }>(`/api/rush/admin/users/${userId}/status`, adminToken, {
       method: 'PUT',
       body: JSON.stringify({ status, reason })
+    });
+  },
+
+  async changeUserPassword(adminToken: string, userId: string, newPassword: string) {
+    return this.adminRequest<{
+      success: boolean;
+      message?: string;
+      profile: any;
+      syncVerifier?: { verifierSalt: string; verifierHash: string };
+      userSnapshot?: any;
+    }>(`/api/rush/admin/users/${userId}/password`, adminToken, {
+      method: 'PUT',
+      body: JSON.stringify({ newPassword })
     });
   },
 
