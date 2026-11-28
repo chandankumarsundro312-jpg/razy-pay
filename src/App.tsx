@@ -51,6 +51,7 @@ import { RushDashboard } from './components/rushpay/RushDashboard';
 import { RushAuthModal } from './components/rushpay/RushAuthModal';
 import { RazyPayAdminDashboard } from './components/rushpay/RazyPayAdminDashboard';
 import { rushApi } from './utils/rushApi';
+import { isRunningInWebViewOrApp } from './utils/device';
 import {
   UserProfile,
   WalletBalances,
@@ -267,19 +268,27 @@ export function App() {
   useEffect(() => {
     loadRushData();
 
-    // Detect referral code from link (supports ?ref=, ?join=, ?r= or /join/CODE)
+    // Detect referral code from link (supports ?ref=, ?invite=, ?join=, ?code=, ?r= or /join/CODE)
     try {
       const url = new URL(window.location.href);
-      let refCode = url.searchParams.get('ref') || url.searchParams.get('join') || url.searchParams.get('r');
+      let refCode =
+        url.searchParams.get('ref') ||
+        url.searchParams.get('invite') ||
+        url.searchParams.get('join') ||
+        url.searchParams.get('code') ||
+        url.searchParams.get('r');
       if (!refCode && url.pathname.includes('/join/')) {
         const parts = url.pathname.split('/join/');
-        if (parts[1]) refCode = parts[1].replace(/[^a-zA-Z0-9-_]/g, '');
+        if (parts[1]) refCode = parts[1].split('/')[0].replace(/[^a-zA-Z0-9_-]/g, '');
       }
 
       if (refCode) {
-        localStorage.setItem('rush_pending_ref', refCode.trim().toUpperCase());
-        // If user is not logged in, open dedicated Sign Up page
-        if (!rushApi.getToken()) {
+        const cleanedRef = refCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+        if (cleanedRef) {
+          localStorage.setItem('rush_pending_ref', cleanedRef);
+        }
+        // If user is not logged in and running inside APK, open dedicated Register page
+        if (!rushApi.getToken() && isRunningInWebViewOrApp()) {
           setRushAuthMode('register');
           setRushAuthOpen(true);
         }

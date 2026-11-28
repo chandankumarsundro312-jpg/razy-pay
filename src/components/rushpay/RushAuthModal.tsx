@@ -331,14 +331,7 @@ export const RushAuthModal: React.FC<RushAuthModalProps> = ({
       {/* Dedicated Full-Screen Top Navigation Bar */}
       <header className="sticky top-0 z-20 bg-slate-950/90 backdrop-blur-xl border-b border-slate-800/80 px-4 sm:px-6 py-3.5">
         <div className="max-w-md mx-auto flex items-center justify-between">
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white text-xs font-bold transition-all cursor-pointer active:scale-95"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span>Back</span>
-          </button>
+          {/* Back button hidden per user request */}
 
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-md shadow-blue-600/30">
@@ -421,7 +414,7 @@ export const RushAuthModal: React.FC<RushAuthModalProps> = ({
                 {isSignUp && (
                   <div className="space-y-1.5">
                     <label className="text-slate-300 font-bold block tracking-wide">
-                      Full Name <span className="text-slate-500 font-normal">(Optional)</span>
+                      Full Name
                     </label>
                     <div className="relative flex items-center">
                       <div className="absolute left-3.5 pointer-events-none">

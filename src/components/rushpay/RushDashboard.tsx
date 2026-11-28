@@ -2082,9 +2082,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                                       <span className="font-mono font-black text-white text-xs block">
                                         {o.id}
                                       </span>
-                                      <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700">
-                                        {(o.paymentMethod || 'upi_qr').replace('_', ' ')}
-                                      </span>
+                                      {/* UPI QR badge text hidden per user request */}
                                     </div>
                                     {utr && (
                                       <span className="text-[11px] text-slate-300 font-medium block truncate">
