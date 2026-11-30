@@ -970,8 +970,11 @@ app.post("/api/razorpay/create-order", async (req: Request, res: Response) => {
     if (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
       try {
         const RazorpayModule = await import("razorpay");
-        const Razorpay = RazorpayModule.default || RazorpayModule;
-        const instance = new Razorpay({
+        const RazorpayCtor = (RazorpayModule.default || RazorpayModule) as unknown as new (options: {
+          key_id: string;
+          key_secret: string;
+        }) => any;
+        const instance = new RazorpayCtor({
           key_id: process.env.RAZORPAY_KEY_ID,
           key_secret: process.env.RAZORPAY_KEY_SECRET
         });
@@ -1330,11 +1333,14 @@ app.get("/api/rush/user/dashboard", requireRushUser, (req: Request, res: Respons
 });
 
 // 3b. Merge any missing historical records from Cloud Firestore into server store
-app.post("/api/rush/user/sync-backup", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/user/sync-backup", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const { firestoreBackup } = req.body || {};
     const result = financialStore.mergeFirestoreBackupForUser(user.profile.id, firestoreBackup);
+    if (result.mergedCount > 0) {
+      await financialStore.flushCloudSyncNow(1000).catch(() => {});
+    }
     res.json({
       success: true,
       mergedCount: result.mergedCount,
@@ -1360,11 +1366,12 @@ app.post("/api/rush/auth/logout", (req: Request, res: Response) => {
 });
 
 // 5. Set or Reset Transaction PIN
-app.post("/api/rush/user/pin", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/user/pin", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const { pin } = req.body;
     financialStore.setTransactionPin(user.profile.id, pin);
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({ success: true, message: 'Transaction PIN configured securely.' });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to set PIN' });
@@ -1372,12 +1379,13 @@ app.post("/api/rush/user/pin", requireRushUser, (req: Request, res: Response) =>
 });
 
 // 5.2 Update User Profile Username (Permanently Saved on Backend Server)
-const handleUpdateRushProfile = (req: Request, res: Response) => {
+const handleUpdateRushProfile = async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const { fullName, username } = req.body || {};
     const targetName = typeof fullName === 'string' ? fullName : typeof username === 'string' ? username : '';
     const updatedProfile = financialStore.updateUserProfile(user.profile.id, { fullName: targetName });
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
 
     if (isSupabaseConfigured()) {
       saveUserToSupabase({
@@ -1428,7 +1436,7 @@ app.post("/api/rush/user/apply-referral", requireRushUser, async (req: Request, 
 });
 
 // 5.5 Update User Settlement UPI ID, Bank Account & Saved Wallets List
-app.post("/api/rush/user/wallet-settings", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/user/wallet-settings", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const { upiId, upiHolderName, bankAccount, savedWallets, deleteWalletId } = req.body;
@@ -1439,6 +1447,7 @@ app.post("/api/rush/user/wallet-settings", requireRushUser, (req: Request, res: 
       savedWallets,
       deleteWalletId
     });
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({
       success: true,
       message: 'Settlement wallet details permanently stored!',
@@ -1449,12 +1458,13 @@ app.post("/api/rush/user/wallet-settings", requireRushUser, (req: Request, res: 
   }
 });
 
-app.delete("/api/rush/user/wallet-settings/:walletId", requireRushUser, (req: Request, res: Response) => {
+app.delete("/api/rush/user/wallet-settings/:walletId", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const updatedProfile = financialStore.updateUserSettlementWallet(user.profile.id, {
       deleteWalletId: req.params.walletId
     });
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({
       success: true,
       message: 'Settlement wallet removed from server!',
@@ -1527,10 +1537,13 @@ app.post("/api/rush/orders/buy", requireRushUser, async (req: Request, res: Resp
 });
 
 // 6.5 Auto-Fail Buy Order if Fixed 5-Minute UTR Window Expires
-app.post("/api/rush/orders/:id/expire", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/orders/:id/expire", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const order = financialStore.expireBuyOrderIfTimedOut(req.params.id, user.profile.id);
+    if (order.status === 'failed') {
+      await financialStore.flushCloudSyncNow(1000).catch(() => {});
+    }
     res.json({
       success: true,
       order,
@@ -1734,10 +1747,13 @@ app.post("/api/rush/withdrawals/quick-request", requireRushUser, async (req: Req
 });
 
 // 8.2 Auto-Fail Withdrawal Request after 7-Minute Window Expires
-app.post("/api/rush/withdrawals/:id/expire", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/withdrawals/:id/expire", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const withdrawal = financialStore.expireWithdrawalIfTimedOut(req.params.id, user.profile.id);
+    if (withdrawal.status === 'failed') {
+      await financialStore.flushCloudSyncNow(1000).catch(() => {});
+    }
     res.json({
       success: true,
       withdrawal,
@@ -1749,10 +1765,11 @@ app.post("/api/rush/withdrawals/:id/expire", requireRushUser, (req: Request, res
 });
 
 // 8.5 Claim 1st Deposit Bonus (₹150)
-app.post("/api/rush/user/claim-first-deposit", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/user/claim-first-deposit", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const result = financialStore.claimFirstDepositReward(user.profile.id);
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
     res.json({
       success: true,
       message: '🎉 ₹150 1st Deposit Bonus successfully credited to your wallet balance!',
@@ -1823,7 +1840,7 @@ app.get("/api/rush/user/order-rewards", requireRushUser, (req: Request, res: Res
   }
 });
 
-app.post("/api/rush/user/order-rewards/claim", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/user/order-rewards/claim", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const milestoneId = String(req.body?.milestoneId || '').trim();
@@ -1832,6 +1849,7 @@ app.post("/api/rush/user/order-rewards/claim", requireRushUser, (req: Request, r
       return;
     }
     const result = financialStore.claimOrderMilestoneReward(user.profile.id, milestoneId);
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
     res.json({
       success: true,
       message: `🎉 ₹${result.rewardInr} Order Completion Reward credited to your wallet balance!`,
@@ -1857,10 +1875,11 @@ app.get("/api/rush/user/daily-login", requireRushUser, (req: Request, res: Respo
   }
 });
 
-app.post("/api/rush/user/daily-login/claim", requireRushUser, (req: Request, res: Response) => {
+app.post("/api/rush/user/daily-login/claim", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
     const result = financialStore.claimDailyLoginReward(user.profile.id);
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
     res.json({
       success: true,
       message: '🎉 ₹10 Daily Login Reward credited to your wallet balance!',
@@ -2137,11 +2156,12 @@ app.post("/api/rush/admin/sell-orders/:id/process", requireAdmin, async (req: Re
 });
 
 // Legacy withdrawal review route
-app.post("/api/rush/admin/withdrawals/:id/review", requireAdmin, (req: Request, res: Response) => {
+app.post("/api/rush/admin/withdrawals/:id/review", requireAdmin, async (req: Request, res: Response) => {
   try {
     const { action, reason, providerRef } = req.body;
     const status = action === 'approve' ? 'completed' : action === 'fail' ? 'failed' : 'rejected';
     const result = financialStore.processWithdrawal(req.params.id, status, reason, providerRef);
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({
       success: true,
       message: `Withdrawal successfully ${action}d`,
@@ -2170,10 +2190,11 @@ app.get("/api/rush/admin/wallets", requireAdmin, (_req: Request, res: Response) 
   }
 });
 
-app.post("/api/rush/admin/wallets/:id/freeze", requireAdmin, (req: Request, res: Response) => {
+app.post("/api/rush/admin/wallets/:id/freeze", requireAdmin, async (req: Request, res: Response) => {
   try {
     const { isFrozen, reason, adminName } = req.body;
     const result = financialStore.freezeUserWallet(req.params.id, Boolean(isFrozen), reason, adminName || 'SuperAdmin');
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
     res.json({ success: true, ...result });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Failed to freeze/unfreeze wallet' });

@@ -6,11 +6,9 @@ import {
   Copy,
   Check,
   Smartphone,
-  ShieldCheck,
   Percent,
   Wallet,
-  Gift,
-  ExternalLink
+  Gift
 } from 'lucide-react';
 import { ExchangeRateConfig, RushPayPlatformConfig } from '../../types/rushpay';
 import { isRunningInWebViewOrApp } from '../../utils/device';
@@ -80,57 +78,27 @@ interface RushLandingProps {
 const BENEFITS = [
   {
     index: '01',
-    title: '9% Instant Cashback',
-    description:
-      'Receive 9% extra RP credits automatically on every verified order with transparent settlement.',
+    title: '9% Instant Commission',
+    description: '',
     icon: Percent
   },
   {
     index: '02',
     title: 'All UPI Apps Supported',
-    description:
-      'Complete payments directly through PhonePe, Google Pay, Paytm, or BHIM with live order verification.',
+    description: '',
     icon: Smartphone
   },
   {
     index: '03',
-    title: 'Fast UPI & Bank Payouts',
+    title: 'Fast UPI Payouts',
     description: '',
     icon: Wallet
   },
   {
     index: '04',
     title: 'Referral & Daily Rewards',
-    description:
-      'Invite friends with your personal code to earn team commissions alongside daily task bonuses.',
+    description: '',
     icon: Gift
-  }
-];
-
-const INSTALL_STEPS = [
-  {
-    step: '01',
-    title: 'Download the APK File',
-    description:
-      'Tap the yellow Download APK button above to save RAZY-PAY.apk directly to your Android device.'
-  },
-  {
-    step: '02',
-    title: 'Allow Browser Installation',
-    description:
-      'If Android prompts for permission, open Settings and enable "Allow from this source" for your browser.'
-  },
-  {
-    step: '03',
-    title: 'Install RAZYPAY',
-    description:
-      'Open the downloaded RAZY-PAY.apk file from your notification shade or Downloads folder and tap Install.'
-  },
-  {
-    step: '04',
-    title: 'Launch & Apply Invite Code',
-    description:
-      'Open the RAZYPAY app, register with your mobile number, and start earning 9% cashback on your orders.'
   }
 ];
 
@@ -140,10 +108,9 @@ export const RushLanding: React.FC<RushLandingProps> = ({
 }) => {
   const isRunningInApk = useMemo(() => isRunningInWebViewOrApp(), []);
   const incomingInvite = useMemo(() => getIncomingInviteCode(), []);
-  const displayReferralCode = incomingInvite.code || 'RAZYPAY9';
+  const displayReferralCode = incomingInvite.code || 'RAZY99';
 
   const [copiedCode, setCopiedCode] = useState(false);
-  const [appLaunchNotice, setAppLaunchNotice] = useState<string | null>(null);
 
   const handleCopyReferralCode = async () => {
     const textToCopy = displayReferralCode;
@@ -166,26 +133,6 @@ export const RushLanding: React.FC<RushLandingProps> = ({
       setTimeout(() => setCopiedCode(false), 2200);
     } catch {
       setCopiedCode(false);
-    }
-  };
-
-  const handleOpenRazypayApp = () => {
-    const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-    const isAndroid = /Android/i.test(ua);
-
-    if (isAndroid && typeof window !== 'undefined') {
-      setAppLaunchNotice(
-        'Opening RAZYPAY App... If the app is not installed yet, tap Download APK above.'
-      );
-      const refParam = incomingInvite.code
-        ? `&ref=${encodeURIComponent(incomingInvite.code)}`
-        : '';
-      const hostAndPath = `${window.location.host}/?isApp=true${refParam}`;
-      window.location.href = `intent://${hostAndPath}#Intent;scheme=https;action=android.intent.action.VIEW;end`;
-    } else {
-      setAppLaunchNotice(
-        'Install RAZY-PAY.apk on your Android device first, then tap Open Razypay App to launch directly.'
-      );
     }
   };
 
@@ -282,19 +229,7 @@ export const RushLanding: React.FC<RushLandingProps> = ({
             </a>
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
-          <div className="shrink-0">
-            <a
-              href={APK_DOWNLOAD_LINK}
-              download="RAZY-PAY.apk"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-yellow-400 hover:bg-yellow-300 text-emerald-950 font-extrabold text-xs sm:text-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-yellow-300"
-            >
-              <Download className="w-4 h-4 shrink-0" />
-              <span>Download APK</span>
-            </a>
-          </div>
+          {/* Top-right Download APK button hidden per user request */}
         </div>
       </header>
 
@@ -320,9 +255,9 @@ export const RushLanding: React.FC<RushLandingProps> = ({
                   </div>
                 </div>
 
-                {/* 9% Cashback Headline */}
+                {/* 9% Commission Headline */}
                 <h1 className="font-['Outfit',sans-serif] font-black text-white tracking-tight leading-[1.08] text-[clamp(2.25rem,4.5vw,3.75rem)] max-w-2xl mx-auto lg:mx-0 [text-wrap:balance]">
-                  Earn <span className="text-yellow-400">9% Cashback</span>
+                  Earn <span className="text-yellow-400">9% Commission</span>
                 </h1>
                 {/* Hero subtext and facts strip hidden per user request */}
               </div>
@@ -384,21 +319,7 @@ export const RushLanding: React.FC<RushLandingProps> = ({
                       <span>Download RAZYPAY APK</span>
                     </a>
 
-                    {/* Secondary Open Razypay App Button */}
-                    <button
-                      type="button"
-                      onClick={handleOpenRazypayApp}
-                      className="w-full min-h-[48px] py-3 px-6 rounded-2xl bg-emerald-900/70 hover:bg-emerald-800/90 active:scale-[0.99] text-white font-bold text-sm border border-emerald-600/50 flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400"
-                    >
-                      <ExternalLink className="w-4 h-4 text-yellow-400 shrink-0" />
-                      <span>Open Razypay App</span>
-                    </button>
-
-                    {appLaunchNotice && (
-                      <p className="text-xs text-emerald-200/90 bg-emerald-950/80 border border-emerald-700/50 rounded-xl px-3.5 py-2.5 leading-relaxed">
-                        {appLaunchNotice}
-                      </p>
-                    )}
+                    {/* Open Razypay App button hidden per user request */}
                   </div>
                 </div>
               </div>

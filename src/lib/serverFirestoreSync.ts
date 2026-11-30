@@ -10,6 +10,9 @@ interface FirebaseAppletConfig {
 }
 
 const MAX_DOC_BYTES = 750_000; // Safe margin below Firestore 1 MiB document limit
+const SYNC_DATA_DIR = process.env.VERCEL ? path.join('/tmp', 'rushpay-data') : path.join(process.cwd(), 'data');
+const SYNC_HASH_CACHE_FILE = path.join(SYNC_DATA_DIR, 'firestore-sync-cache.json');
+const QUOTA_COOLDOWN_MS = 5 * 60 * 1000; // Pause cloud writes for 5m on HTTP 429, then auto-retry dirty docs
 
 function loadFirebaseConfig(): FirebaseAppletConfig | null {
   try {
@@ -142,12 +145,70 @@ class ServerFirestoreSync {
   private config: FirebaseAppletConfig | null;
   private syncedHashes = new Map<string, string>();
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private latestDbRef: RushPayDatabase | null = null;
   private inflightSync: Promise<void> | null = null;
   private pendingResync = false;
+  private quotaCooldownUntilMs = 0;
 
   constructor() {
     this.config = loadFirebaseConfig();
+    this.loadSyncedHashCache();
+  }
+
+  private loadSyncedHashCache(): void {
+    try {
+      if (!fs.existsSync(SYNC_HASH_CACHE_FILE)) return;
+      const raw = fs.readFileSync(SYNC_HASH_CACHE_FILE, 'utf-8');
+      if (!raw || raw.trim().length < 2) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string') {
+            this.syncedHashes.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: cache rebuilds on next successful sync
+    }
+  }
+
+  private saveSyncedHashCache(): void {
+    try {
+      if (!fs.existsSync(SYNC_DATA_DIR)) {
+        fs.mkdirSync(SYNC_DATA_DIR, { recursive: true });
+      }
+      const obj: Record<string, string> = {};
+      for (const [k, v] of this.syncedHashes.entries()) {
+        obj[k] = v;
+      }
+      const tmp = `${SYNC_HASH_CACHE_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(obj), 'utf-8');
+      fs.renameSync(tmp, SYNC_HASH_CACHE_FILE);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private isQuotaCoolingDown(): boolean {
+    return Date.now() < this.quotaCooldownUntilMs;
+  }
+
+  private markQuotaExceeded(): void {
+    const wasCoolingDown = this.isQuotaCoolingDown();
+    this.quotaCooldownUntilMs = Date.now() + QUOTA_COOLDOWN_MS;
+    if (!wasCoolingDown) {
+      console.warn('[ServerFirestoreSync] Firestore quota rate-limited (HTTP 429). Keeping changes safely on server disk and scheduling automatic retry.');
+    }
+    if (!this.retryTimer && this.latestDbRef) {
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (this.latestDbRef) {
+          this.triggerSync();
+        }
+      }, QUOTA_COOLDOWN_MS + 1000);
+    }
   }
 
   public isEnabled(): boolean {
@@ -190,11 +251,12 @@ class ServerFirestoreSync {
     collectionPath: string,
     docId: string,
     rawData: Record<string, any>
-  ): Promise<boolean> {
-    if (!this.config || !docId) return false;
+  ): Promise<'ok' | 'quota' | 'error'> {
+    if (!this.config || !docId) return 'error';
+    if (this.isQuotaCoolingDown()) return 'quota';
     const data = sanitizeForDocLimit(rawData);
     const keys = Object.keys(data);
-    if (keys.length === 0) return true;
+    if (keys.length === 0) return 'ok';
 
     const fields: Record<string, any> = {};
     for (const k of keys) {
@@ -218,9 +280,13 @@ class ServerFirestoreSync {
         },
         7000
       );
-      return res.ok;
+      if (res.status === 429) {
+        this.markQuotaExceeded();
+        return 'quota';
+      }
+      return res.ok ? 'ok' : 'error';
     } catch {
-      return false;
+      return 'error';
     }
   }
 
@@ -258,6 +324,10 @@ class ServerFirestoreSync {
         },
         9000
       );
+      if (res.status === 429) {
+        this.markQuotaExceeded();
+        return [];
+      }
       if (!res.ok) return [];
       const rows = await res.json();
       if (!Array.isArray(rows)) return [];
@@ -494,26 +564,41 @@ class ServerFirestoreSync {
 
   private async runSyncLoop(): Promise<void> {
     if (!this.config || !this.latestDbRef) return;
+    if (this.isQuotaCoolingDown()) return;
     do {
       this.pendingResync = false;
       const snapshotDb = this.latestDbRef;
       const tasks = this.buildDirtyWriteTasks(snapshotDb);
       if (tasks.length === 0) break;
 
-      const CONCURRENCY = 6;
+      const CONCURRENCY = 4;
       let cursor = 0;
+      let wroteAny = false;
+      let hitQuota = false;
+
       const worker = async () => {
-        while (cursor < tasks.length) {
+        while (cursor < tasks.length && !hitQuota) {
           const item = tasks[cursor++];
-          const ok = await this.upsertDocument(item.collectionPath, item.docId, item.payload);
-          if (ok) {
+          const status = await this.upsertDocument(item.collectionPath, item.docId, item.payload);
+          if (status === 'ok') {
             this.syncedHashes.set(item.cacheKey, item.hash);
+            wroteAny = true;
+          } else if (status === 'quota') {
+            hitQuota = true;
+            break;
           }
         }
       };
 
       const workers = Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, () => worker());
       await Promise.allSettled(workers);
+
+      if (wroteAny) {
+        this.saveSyncedHashCache();
+      }
+      if (hitQuota) {
+        break;
+      }
     } while (this.pendingResync);
   }
 

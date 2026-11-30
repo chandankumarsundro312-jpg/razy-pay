@@ -11,10 +11,39 @@ import {
 const ADMIN_TOKEN_KEY = 'chandan_store_admin_token';
 const ADMIN_USER_KEY = 'chandan_store_admin_info';
 
+function readAdminToken(): string | null {
+  return localStorage.getItem(ADMIN_TOKEN_KEY) || sessionStorage.getItem(ADMIN_TOKEN_KEY);
+}
+
+async function apiRequest<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((options.headers as Record<string, string>) || {})
+  };
+
+  const adminToken = readAdminToken();
+  if (adminToken && !headers['Authorization']) {
+    headers['Authorization'] = `Bearer ${adminToken}`;
+  }
+
+  const res = await fetch(endpoint, {
+    ...options,
+    headers
+  });
+
+  const data = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed with status ${res.status}`);
+  }
+
+  return data as T;
+}
+
 export const api = {
   // Admin Token Management
   getAdminToken(): string | null {
-    return localStorage.getItem(ADMIN_TOKEN_KEY) || sessionStorage.getItem(ADMIN_TOKEN_KEY);
+    return readAdminToken();
   },
 
   setAdminToken(token: string, persist: boolean = true) {
@@ -51,30 +80,7 @@ export const api = {
   },
 
   // Helper for requests
-  async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...((options.headers as Record<string, string>) || {})
-    };
-
-    const adminToken = this.getAdminToken();
-    if (adminToken && !headers['Authorization']) {
-      headers['Authorization'] = `Bearer ${adminToken}`;
-    }
-
-    const res = await fetch(endpoint, {
-      ...options,
-      headers
-    });
-
-    const data = await res.json().catch(() => ({}));
-
-    if (!res.ok) {
-      throw new Error(data.error || `Request failed with status ${res.status}`);
-    }
-
-    return data as T;
-  },
+  request: apiRequest,
 
   // ==========================================================================
   // PUBLIC CLIENT APIS (NO CUSTOMER LOGIN)
@@ -96,12 +102,12 @@ export const api = {
     if (params?.featured) query.set('featured', 'true');
 
     const url = `/api/phones${query.toString() ? `?${query.toString()}` : ''}`;
-    return this.request<{ phones: PhoneListing[]; total: number }>(url);
+    return apiRequest<{ phones: PhoneListing[]; total: number }>(url);
   },
 
   // Get Single Phone Details
   async getPhone(id: string): Promise<{ phone: PhoneListing }> {
-    return this.request<{ phone: PhoneListing }>(`/api/phones/${id}`);
+    return apiRequest<{ phone: PhoneListing }>(`/api/phones/${id}`);
   },
 
   // Submit Listing ("List Your Phone" - Public Submission)
@@ -111,7 +117,7 @@ export const api = {
     message: string;
     listing: PhoneListing;
   }> {
-    return this.request('/api/phones/submit', {
+    return apiRequest('/api/phones/submit', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
@@ -141,7 +147,7 @@ export const api = {
     upiId: string;
     message: string;
   }> {
-    return this.request('/api/bookings', {
+    return apiRequest('/api/bookings', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
@@ -154,7 +160,7 @@ export const api = {
     paymentClaim?: PaymentClaim;
     qrSettings: QrSettings;
   }> {
-    return this.request('/api/bookings/lookup', {
+    return apiRequest('/api/bookings/lookup', {
       method: 'POST',
       body: JSON.stringify({ bookingId, customerPhone })
     });
@@ -165,7 +171,7 @@ export const api = {
     bookings: RentalBooking[];
     payments: PaymentClaim[];
   }> {
-    return this.request('/api/bookings/my-orders', {
+    return apiRequest('/api/bookings/my-orders', {
       method: 'POST',
       body: JSON.stringify({ customerPhone })
     });
@@ -185,7 +191,7 @@ export const api = {
     paymentClaim: PaymentClaim;
     booking: RentalBooking;
   }> {
-    return this.request('/api/payments/claim', {
+    return apiRequest('/api/payments/claim', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
@@ -196,7 +202,7 @@ export const api = {
     qrSettings: QrSettings;
     settings: WebsiteSettings;
   }> {
-    return this.request('/api/qr-settings');
+    return apiRequest('/api/qr-settings');
   },
 
   // ==========================================================================
@@ -208,7 +214,7 @@ export const api = {
     merchantName: string;
     isLive: boolean;
   }> {
-    return this.request('/api/razorpay/config');
+    return apiRequest('/api/razorpay/config');
   },
 
   async createRazorpayOrder(payload: {
@@ -230,7 +236,7 @@ export const api = {
       email: string;
     };
   }> {
-    return this.request('/api/razorpay/create-order', {
+    return apiRequest('/api/razorpay/create-order', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
@@ -249,7 +255,7 @@ export const api = {
     paymentId: string;
     booking?: RentalBooking | null;
   }> {
-    return this.request('/api/razorpay/verify-payment', {
+    return apiRequest('/api/razorpay/verify-payment', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
@@ -264,7 +270,7 @@ export const api = {
     token: string;
     admin: { name: string; phone: string; email: string; role: string };
   }> {
-    const res = await this.request<{
+    const res = await apiRequest<{
       success: boolean;
       token: string;
       admin: { name: string; phone: string; email: string; role: string };
@@ -282,7 +288,7 @@ export const api = {
 
   async adminLogout(): Promise<{ success: boolean }> {
     try {
-      await this.request('/api/admin/logout', { method: 'POST' });
+      await apiRequest('/api/admin/logout', { method: 'POST' });
     } finally {
       this.clearAdminToken();
     }
@@ -295,22 +301,22 @@ export const api = {
     pendingPaymentsList: PaymentClaim[];
     recentAuditLogs: AdminAuditLog[];
   }> {
-    return this.request('/api/admin/overview');
+    return apiRequest('/api/admin/overview');
   },
 
   async getAdminPhones(): Promise<{ phones: PhoneListing[] }> {
-    return this.request('/api/admin/phones');
+    return apiRequest('/api/admin/phones');
   },
 
   async addAdminPhone(payload: any): Promise<{ success: boolean; phone: PhoneListing }> {
-    return this.request('/api/admin/phones', {
+    return apiRequest('/api/admin/phones', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
   },
 
   async updateAdminPhone(id: string, payload: any): Promise<{ success: boolean; phone: PhoneListing }> {
-    return this.request(`/api/admin/phones/${id}`, {
+    return apiRequest(`/api/admin/phones/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload)
     });
@@ -320,20 +326,20 @@ export const api = {
     success: boolean;
     phone: PhoneListing;
   }> {
-    return this.request(`/api/admin/phones/${id}/approval`, {
+    return apiRequest(`/api/admin/phones/${id}/approval`, {
       method: 'PUT',
       body: JSON.stringify({ approvalStatus })
     });
   },
 
   async deleteAdminPhone(id: string): Promise<{ success: boolean; message: string }> {
-    return this.request(`/api/admin/phones/${id}`, {
+    return apiRequest(`/api/admin/phones/${id}`, {
       method: 'DELETE'
     });
   },
 
   async getAdminBookings(): Promise<{ bookings: RentalBooking[] }> {
-    return this.request('/api/admin/bookings');
+    return apiRequest('/api/admin/bookings');
   },
 
   async updateBookingStatus(
@@ -342,14 +348,14 @@ export const api = {
     paymentStatus?: string,
     adminNotes?: string
   ): Promise<{ success: boolean; booking: RentalBooking }> {
-    return this.request(`/api/admin/bookings/${id}/status`, {
+    return apiRequest(`/api/admin/bookings/${id}/status`, {
       method: 'PUT',
       body: JSON.stringify({ bookingStatus, paymentStatus, adminNotes })
     });
   },
 
   async getAdminPayments(): Promise<{ payments: PaymentClaim[] }> {
-    return this.request('/api/admin/payments');
+    return apiRequest('/api/admin/payments');
   },
 
   async verifyPayment(
@@ -357,7 +363,7 @@ export const api = {
     action: 'verify' | 'reject' | 'refund',
     adminNotes?: string
   ): Promise<{ success: boolean; payment: PaymentClaim; booking?: RentalBooking }> {
-    return this.request(`/api/admin/payments/${id}/verify`, {
+    return apiRequest(`/api/admin/payments/${id}/verify`, {
       method: 'POST',
       body: JSON.stringify({ action, adminNotes })
     });
@@ -367,21 +373,21 @@ export const api = {
     success: boolean;
     qrSettings: QrSettings;
   }> {
-    return this.request('/api/admin/qr-settings', {
+    return apiRequest('/api/admin/qr-settings', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
   },
 
   async getSettings(): Promise<{ settings: WebsiteSettings }> {
-    return this.request('/api/settings');
+    return apiRequest('/api/settings');
   },
 
   async updateWebsiteSettings(payload: Partial<WebsiteSettings>): Promise<{
     success: boolean;
     settings: WebsiteSettings;
   }> {
-    return this.request('/api/admin/settings', {
+    return apiRequest('/api/admin/settings', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
@@ -392,13 +398,13 @@ export const api = {
     navigationConfig: any[];
     settings: WebsiteSettings;
   }> {
-    return this.request('/api/admin/navigation', {
+    return apiRequest('/api/admin/navigation', {
       method: 'PUT',
       body: JSON.stringify({ navigationConfig })
     });
   },
 
   async getAdminAuditLogs(): Promise<{ auditLogs: AdminAuditLog[] }> {
-    return this.request('/api/admin/audit-logs');
+    return apiRequest('/api/admin/audit-logs');
   }
 };

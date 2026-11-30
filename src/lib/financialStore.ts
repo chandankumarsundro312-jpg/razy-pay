@@ -32,6 +32,9 @@ const DATA_DIR = BASE_DATA_DIR;
 const DB_FILE = path.join(DATA_DIR, 'rushpay-financial-db.json');
 const DB_BACKUP_FILE = path.join(DATA_DIR, 'rushpay-financial-db.backup.json');
 const DB_TMP_FILE = path.join(DATA_DIR, 'rushpay-financial-db.json.tmp');
+const USERS_BACKEND_FILE = path.join(DATA_DIR, 'users-backend-store.json');
+const USERS_BACKEND_TMP_FILE = path.join(DATA_DIR, 'users-backend-store.json.tmp');
+const TX_JOURNAL_FILE = path.join(DATA_DIR, 'transactions-journal.ndjson');
 
 try {
   if (!fs.existsSync(DATA_DIR)) {
@@ -171,6 +174,18 @@ function hashSecret(secret: string, salt: string): string {
   return crypto.pbkdf2Sync(secret, salt, 10000, 64, 'sha512').toString('hex');
 }
 
+function verifyHashSecret(secret: string, salt: string, expectedHash: string): boolean {
+  if (!secret || !salt || !expectedHash) return false;
+  try {
+    const candidate = hashSecret(secret, salt);
+    const a = Buffer.from(candidate, 'hex');
+    const b = Buffer.from(expectedHash, 'hex');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
 function computeSyncVerifier(password: string, existingSalt?: string): { verifierSalt: string; verifierHash: string } {
   const verifierSalt = existingSalt || crypto.randomBytes(16).toString('hex');
   const verifierHash = crypto.pbkdf2Sync(password, verifierSalt, 10000, 32, 'sha512').toString('hex');
@@ -214,10 +229,53 @@ export class FinancialStore {
   private cloudReadyPromise: Promise<void>;
   private lastCloudRefreshMs = 0;
 
+  private generateUniqueInviteCode(): string {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    for (let attempt = 0; attempt < 40; attempt++) {
+      let code = '';
+      for (let i = 0; i < 6; i++) {
+        code += alphabet[crypto.randomInt(0, alphabet.length)];
+      }
+      if (!this.db.referralCodeIndex[code]) {
+        return code;
+      }
+    }
+    return crypto.randomBytes(3).toString('hex').toUpperCase();
+  }
+
+  private normalizeInviteCodesToSixChars(): boolean {
+    let changed = false;
+    for (const [uid, stored] of Object.entries(this.db.users || {})) {
+      if (!stored?.profile) continue;
+      const current = String(stored.profile.referralCode || '').trim().toUpperCase();
+      if (current.length === 6 && /^[A-Z0-9]{6}$/.test(current)) {
+        if (!this.db.referralCodeIndex[current]) {
+          this.db.referralCodeIndex[current] = uid;
+        }
+        continue;
+      }
+      // Preserve old code in index so previously shared invite links keep working
+      if (current && !this.db.referralCodeIndex[current]) {
+        this.db.referralCodeIndex[current] = uid;
+      }
+      const nextCode = this.generateUniqueInviteCode();
+      stored.profile.referralCode = nextCode;
+      this.db.referralCodeIndex[nextCode] = uid;
+      changed = true;
+    }
+    return changed;
+  }
+
   constructor() {
     this.db = this.load();
     this.migrateLegacyRushPayDb();
     this.seedDefaults();
+    const normalized = this.normalizeInviteCodesToSixChars();
+    if (normalized) {
+      this.save(false);
+    } else if (!fs.existsSync(USERS_BACKEND_FILE)) {
+      this.save(true);
+    }
     this.cloudReadyPromise = this.hydrateAllFromCloud(true).catch(() => {});
   }
 
@@ -235,7 +293,7 @@ export class FinancialStore {
   public async hydrateAllFromCloud(force = false): Promise<void> {
     if (!serverFirestoreSync.isEnabled()) return;
     const now = Date.now();
-    if (!force && now - this.lastCloudRefreshMs < 20_000) return;
+    if (!force && now - this.lastCloudRefreshMs < 300_000) return;
     this.lastCloudRefreshMs = now;
 
     const bundle = await serverFirestoreSync.fetchAllCloudCollections();
@@ -316,10 +374,11 @@ export class FinancialStore {
       const cloudVerifierHash = uDoc.verifierHash || cred?.verifierHash || undefined;
 
       if (!existing) {
+        const rawRefCode = String(rawProfile?.referralCode || uDoc.referralCode || '').trim().toUpperCase();
         const refCode =
-          rawProfile?.referralCode ||
-          uDoc.referralCode ||
-          `RP-${cleanMobile.slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+          rawRefCode.length === 6 && /^[A-Z0-9]{6}$/.test(rawRefCode)
+            ? rawRefCode
+            : this.generateUniqueInviteCode();
 
         const profile: UserProfile = {
           ...(rawProfile || {}),
@@ -601,9 +660,13 @@ export class FinancialStore {
         const { verifierSalt: syncSalt, verifierHash: syncVerifierHash } = computeSyncVerifier(rawPwd);
 
         let refCode = lu.referralCode ? String(lu.referralCode).trim().toUpperCase() : '';
-        if (!refCode || (this.db.referralCodeIndex[refCode] && this.db.referralCodeIndex[refCode] !== targetUserId)) {
-          const suffix = crypto.createHash('sha1').update(targetUserId).digest('hex').slice(0, 4).toUpperCase();
-          refCode = `RP-${cleanMobile.slice(-4)}${suffix}`;
+        if (
+          !refCode ||
+          refCode.length !== 6 ||
+          !/^[A-Z0-9]{6}$/.test(refCode) ||
+          (this.db.referralCodeIndex[refCode] && this.db.referralCodeIndex[refCode] !== targetUserId)
+        ) {
+          refCode = this.generateUniqueInviteCode();
         }
 
         const savedWallets: RegisteredSettlementWallet[] = [];
@@ -895,6 +958,91 @@ export class FinancialStore {
     };
   }
 
+  private buildStructuredUsersBackendSnapshot(): Record<string, any> {
+    const ordersByUser = new Map<string, BuyOrder[]>();
+    for (const o of this.db.orders || []) {
+      const list = ordersByUser.get(o.userId) || [];
+      list.push(o);
+      ordersByUser.set(o.userId, list);
+    }
+
+    const withdrawalsByUser = new Map<string, SellWithdrawRequest[]>();
+    for (const w of this.db.withdrawals || []) {
+      const list = withdrawalsByUser.get(w.userId) || [];
+      list.push(w);
+      withdrawalsByUser.set(w.userId, list);
+    }
+
+    const ledgerByUser = new Map<string, LedgerEntry[]>();
+    for (const l of this.db.ledger || []) {
+      const list = ledgerByUser.get(l.userId) || [];
+      list.push(l);
+      ledgerByUser.set(l.userId, list);
+    }
+
+    const referralsByUser = new Map<string, ReferralRewardRecord[]>();
+    for (const r of this.db.referrals || []) {
+      const list = referralsByUser.get(r.referrerUserId) || [];
+      list.push(r);
+      referralsByUser.set(r.referrerUserId, list);
+    }
+
+    const usersByMobile: Record<string, any> = {};
+    for (const stored of Object.values(this.db.users || {})) {
+      if (!stored?.profile?.id) continue;
+      const uid = stored.profile.id;
+      const mobile = String(stored.profile.mobile || '').replace(/\D/g, '');
+      const key = mobile || uid;
+      usersByMobile[key] = {
+        userId: uid,
+        mobile,
+        fullName: stored.profile.fullName,
+        email: stored.profile.email,
+        referralCode: stored.profile.referralCode,
+        referredBy: stored.profile.referredBy || null,
+        accountStatus: stored.profile.accountStatus,
+        createdAt: stored.profile.createdAt,
+        lastLoginAt: stored.profile.lastLoginAt || null,
+        credentials: {
+          passwordHash: stored.passwordHash,
+          salt: stored.salt,
+          syncSalt: stored.syncSalt || null,
+          syncVerifierHash: stored.syncVerifierHash || null,
+          pinHash: stored.pinHash || null,
+          pinSalt: stored.pinSalt || null
+        },
+        wallet: stored.wallet,
+        orders: ordersByUser.get(uid) || [],
+        withdrawals: withdrawalsByUser.get(uid) || [],
+        ledger: ledgerByUser.get(uid) || [],
+        referrals: referralsByUser.get(uid) || [],
+        updatedAt: stored.wallet?.updatedAt || stored.profile.lastLoginAt || stored.profile.createdAt
+      };
+    }
+
+    return {
+      updatedAt: new Date().toISOString(),
+      totalUsers: Object.keys(usersByMobile).length,
+      usersByMobile
+    };
+  }
+
+  private appendTransactionJournal(event: string, details: Record<string, any>): void {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      const line = JSON.stringify({
+        timestamp: new Date().toISOString(),
+        event,
+        ...details
+      });
+      fs.appendFileSync(TX_JOURNAL_FILE, `${line}\n`, 'utf-8');
+    } catch {
+      // Non-fatal journal error
+    }
+  }
+
   private save(skipCloudSync = false): void {
     try {
       if (!fs.existsSync(DATA_DIR)) {
@@ -906,6 +1054,10 @@ export class FinancialStore {
       fs.renameSync(DB_TMP_FILE, DB_FILE);
       // Maintain rolling backup copy
       fs.writeFileSync(DB_BACKUP_FILE, serialized, 'utf-8');
+      // Maintain structured per-user backend archive (mobile, hashed credentials, wallet balances, orders, withdrawals, ledger)
+      const structuredSnapshot = JSON.stringify(this.buildStructuredUsersBackendSnapshot(), null, 2);
+      fs.writeFileSync(USERS_BACKEND_TMP_FILE, structuredSnapshot, 'utf-8');
+      fs.renameSync(USERS_BACKEND_TMP_FILE, USERS_BACKEND_FILE);
     } catch (err) {
       console.error('Failed to save rushpay db:', err);
     }
@@ -1110,7 +1262,7 @@ export class FinancialStore {
     const userId = `usr_${crypto.randomBytes(8).toString('hex')}`;
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashSecret(params.password, salt);
-    const userReferralCode = `RP-${cleanMobile.slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const userReferralCode = this.generateUniqueInviteCode();
 
     // Validate referral code if provided
     let referredBy: string | undefined = undefined;
@@ -1491,7 +1643,7 @@ export class FinancialStore {
       }
 
       const hasServerHash = Boolean(stored.passwordHash && stored.salt);
-      const matchesServerHash = hasServerHash && hashSecret(params.password, stored.salt) === stored.passwordHash;
+      const matchesServerHash = hasServerHash && verifyHashSecret(params.password, stored.salt, stored.passwordHash);
       const matchesSyncVerifier =
         !matchesServerHash &&
         Boolean(stored.syncSalt && stored.syncVerifierHash) &&
@@ -1524,8 +1676,14 @@ export class FinancialStore {
       }
       const fsSalt = backupUser.verifierSalt || params.firestoreBackup?.credential?.verifierSalt;
       const fsHash = backupUser.verifierHash || params.firestoreBackup?.credential?.verifierHash;
+      const fsServerSalt = backupUser.serverSalt || params.firestoreBackup?.credential?.serverSalt;
+      const fsServerHash = backupUser.serverPasswordHash || params.firestoreBackup?.credential?.serverPasswordHash;
       if (fsSalt && fsHash) {
         if (!verifySyncVerifier(params.password, fsSalt, fsHash)) {
+          throw new Error('Incorrect password for this registered mobile number');
+        }
+      } else if (fsServerSalt && fsServerHash) {
+        if (!verifyHashSecret(params.password, fsServerSalt, fsServerHash)) {
           throw new Error('Incorrect password for this registered mobile number');
         }
       } else if (backupUser.passwordHash && typeof backupUser.passwordHash === 'string') {
@@ -1538,10 +1696,11 @@ export class FinancialStore {
       const salt = crypto.randomBytes(16).toString('hex');
       const passwordHash = hashSecret(params.password, salt);
       const verifier = computeSyncVerifier(params.password, fsSalt);
+      const rawRestoredRef = String(backupUser.profile?.referralCode || backupUser.referralCode || '').trim().toUpperCase();
       const restoredRefCode =
-        backupUser.profile?.referralCode ||
-        backupUser.referralCode ||
-        `RP-${cleanMobile.slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+        rawRestoredRef.length === 6 && /^[A-Z0-9]{6}$/.test(rawRestoredRef)
+          ? rawRestoredRef
+          : this.generateUniqueInviteCode();
 
       const profile: UserProfile = {
         ...(backupUser.profile || {}),
@@ -1597,7 +1756,7 @@ export class FinancialStore {
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashSecret(params.password, salt);
     const verifier = computeSyncVerifier(params.password);
-    const userReferralCode = `RP-${cleanMobile.slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const userReferralCode = this.generateUniqueInviteCode();
 
     // Validate referral code if provided
     let referredBy: string | undefined = undefined;
@@ -1648,6 +1807,19 @@ export class FinancialStore {
     this.db.mobileIndex[cleanMobile] = newUserId;
     this.db.referralCodeIndex[userReferralCode] = newUserId;
 
+    // Record initial welcome bonus transaction in ledger so new user balance is permanently audited
+    this.db.ledger.push({
+      id: `led_welcome_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      userId: newUserId,
+      entryType: 'WELCOME_BONUS',
+      amountPaise: wallet.availablePaise,
+      balanceBeforePaise: 0,
+      balanceAfterPaise: wallet.availablePaise,
+      description: 'New user welcome bonus credited (₹100.00)',
+      referenceId: `WELCOME-${newUserId}`,
+      createdAt: profile.createdAt
+    });
+
     if (referredBy && this.db.users[referredBy]) {
       const rewardPaise = this.db.config.referralRewardPaise || 10000;
       this.db.referrals.push({
@@ -1681,6 +1853,14 @@ export class FinancialStore {
     }
 
     const token = this.createSession(newUserId);
+    this.appendTransactionJournal('NEW_USER_REGISTERED', {
+      userId: newUserId,
+      mobile: cleanMobile,
+      fullName: profile.fullName,
+      referralCode: userReferralCode,
+      referredBy: referredBy || null,
+      initialBalancePaise: wallet.availablePaise
+    });
     this.save();
     return { user: profile, token, isNewUser: true, syncVerifier: verifier };
   }
@@ -2030,6 +2210,18 @@ export class FinancialStore {
       user.profile.bankAccount = params.bankAccount;
     }
     if (Array.isArray(params.savedWallets)) {
+      const existingWallets = Array.isArray(user.profile.savedWallets) ? user.profile.savedWallets : [];
+      if (!params.deleteWalletId && params.savedWallets.length > 1) {
+        throw new Error('Only 1 wallet can be added at a time. Remove your existing wallet first.');
+      }
+      if (
+        !params.deleteWalletId &&
+        existingWallets.length >= 1 &&
+        params.savedWallets.length >= existingWallets.length &&
+        params.savedWallets.some((w) => !existingWallets.some((ew) => ew.id === String(w.id)))
+      ) {
+        throw new Error('Only 1 wallet can be added at a time. Remove your existing wallet first.');
+      }
       user.profile.savedWallets = params.savedWallets.map((w) => ({
         id: String(w.id),
         type: w.type === 'bank' ? 'bank' : 'upi',
@@ -3588,6 +3780,7 @@ export class FinancialStore {
 
     const fallbackLedgerDesc = (l: LedgerEntry): string => {
       if (l.description && l.description.trim()) return l.description;
+      if (l.entryType === 'WELCOME_BONUS') return 'New User Welcome Bonus (₹100)';
       if (l.entryType === 'BUY_CREDIT') return `Buy RP Order ${l.referenceId || l.relatedOrderId || ''} credited`.trim();
       if (l.entryType === 'FIRST_DEPOSIT_REWARD') return '1st Deposit Starter Program Bonus (₹150)';
       if (l.entryType === 'DAILY_LOGIN_REWARD') return 'Daily Login Reward (₹10)';

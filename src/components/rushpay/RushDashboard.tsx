@@ -1078,10 +1078,16 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     }
   };
 
-  // Handle Add Wallet Registration (Permanently saved to Database & Firestore)
+  // Handle Add Wallet Registration (Permanently saved to Database & Firestore — max 1 wallet in Sell RP)
   const handleSaveWallet = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionError(null);
+
+    if (savedWallets.length >= 1) {
+      setActionError('Only 1 wallet can be added in Sell RP. Please remove your existing wallet first.');
+      setIsAddWalletOpen(false);
+      return;
+    }
 
     if (newWalletType === 'upi') {
       if (!newWalletUpi.trim()) {
@@ -1102,10 +1108,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
         accountIdentifier: newWalletUpi.trim(),
         holderName: newWalletHolder.trim() || profile.fullName,
         provider: selectedUpiProvider,
-        isDefault: savedWallets.length === 0,
+        isDefault: true,
         createdAt: new Date().toISOString()
       };
-      const updated = [...savedWallets, newWallet];
+      const updated = [newWallet];
       setSavedWallets(updated);
       try {
         localStorage.setItem(`rush_wallets_${profile.id}`, JSON.stringify(updated));
@@ -1142,10 +1148,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
         holderName: newWalletHolder.trim() || profile.fullName,
         bankName: newWalletBankName.trim() || 'Indian Bank',
         ifsc: newWalletIfsc.trim().toUpperCase(),
-        isDefault: savedWallets.length === 0,
+        isDefault: true,
         createdAt: new Date().toISOString()
       };
-      const updated = [...savedWallets, newWallet];
+      const updated = [newWallet];
       setSavedWallets(updated);
       try {
         localStorage.setItem(`rush_wallets_${profile.id}`, JSON.stringify(updated));
@@ -1932,7 +1938,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                             Telegram Customer Support
                           </span>
                           <span className="text-[10px] text-sky-100 font-normal">
-                            Live Agent Desk • @RAZYPAYCUSTOMER
+                            Live Agent Desk
                           </span>
                         </div>
                       </div>
@@ -2342,15 +2348,26 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               )}
             </div>
 
-            {/* 3. Add Wallet: Full-Width Blue Button */}
-            <button
-              type="button"
-              onClick={() => setIsAddWalletOpen(true)}
-              className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm shadow-xl shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98"
-            >
-              <Plus className="w-5 h-5" />
-              <span>Add Wallet</span>
-            </button>
+            {/* 3. Add Wallet: Full-Width Blue Button (Only 1 wallet allowed in Sell RP until removed) */}
+            {savedWallets.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => setIsAddWalletOpen(true)}
+                className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm shadow-xl shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98"
+              >
+                <Plus className="w-5 h-5" />
+                <span>Add Wallet</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled
+                className="w-full py-3.5 px-4 rounded-2xl bg-slate-900/80 border border-slate-800 text-slate-400 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-not-allowed"
+              >
+                <Lock className="w-4 h-4 shrink-0 text-slate-500" />
+                <span>Only 1 Wallet Allowed — Remove Existing Wallet to Add New</span>
+              </button>
+            )}
 
             {/* Add Wallet Registration Modal (Full Screen) */}
             {isAddWalletOpen && (
@@ -2929,7 +2946,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       setReferralCodeInput(e.target.value.toUpperCase());
                       if (referralApplyError) setReferralApplyError(null);
                     }}
-                    placeholder="Enter Referral Code (e.g. RP-1234AB)"
+                    placeholder="Enter Invite Code (e.g. A7K9M2)"
                     maxLength={24}
                     disabled={isApplyingReferral}
                     className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 focus:border-indigo-500 focus:outline-none text-white font-mono text-xs sm:text-sm uppercase tracking-wider placeholder:normal-case placeholder:font-sans placeholder:text-slate-500"
@@ -3527,7 +3544,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       </div>
                       <div className="text-left">
                         <span className="block font-black text-sm sm:text-base text-white">24/7 Telegram Support</span>
-                        <span className="text-[11px] sm:text-xs text-blue-100 font-normal">Live Agent Chat (@RAZYPAYCUSTOMER)</span>
+                        <span className="text-[11px] sm:text-xs text-blue-100 font-normal">Live Agent Chat</span>
                       </div>
                     </div>
                     <ChevronRight className="w-5 h-5 text-white/80 group-hover:translate-x-1 transition-transform shrink-0" />

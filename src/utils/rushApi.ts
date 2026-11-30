@@ -18,13 +18,98 @@ import {
 const STORAGE_KEY = 'rps_token';
 const USER_KEY = 'rps_user';
 
+function readRushToken(): string | null {
+  try {
+    return localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function clearRushSessionStorage(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(USER_KEY);
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function rushRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const token = readRushToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((options.headers as Record<string, string>) || {})
+  };
+
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const response = await fetch(path, {
+    ...options,
+    headers
+  });
+
+  let data: any = {};
+  let rawText = '';
+  try {
+    rawText = await response.text();
+    data = JSON.parse(rawText);
+  } catch {
+    data = {};
+  }
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      // Token expired or invalid on server - auto purge local session
+      clearRushSessionStorage();
+    }
+
+    // Check all possible error shapes
+    const errorMsg =
+      data.error ||
+      data.message ||
+      data.msg ||
+      (response.status === 404
+        ? 'API endpoint not reachable. Please verify server routing.'
+        : response.status === 500
+        ? (data.error || 'Server error processing registration. Please try again.')
+        : `Request failed with status ${response.status}`);
+
+    throw new Error(errorMsg);
+  }
+  return data as T;
+}
+
+async function rushAdminRequest<T>(path: string, adminToken: string, options: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${adminToken}`,
+    ...((options.headers as Record<string, string>) || {})
+  };
+
+  const res = await fetch(path, {
+    ...options,
+    headers
+  });
+
+  let data: any = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+
+  if (!res.ok) {
+    throw new Error(data.error || data.message || `Request failed with status ${res.status}`);
+  }
+  return data as T;
+}
+
 export const rushApi = {
   getToken(): string | null {
-    try {
-      return localStorage.getItem(STORAGE_KEY);
-    } catch {
-      return null;
-    }
+    return readRushToken();
   },
 
   setSession(token: string, user: UserProfile) {
@@ -37,12 +122,7 @@ export const rushApi = {
   },
 
   clearSession() {
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-      localStorage.removeItem(USER_KEY);
-    } catch (e) {
-      console.error(e);
-    }
+    clearRushSessionStorage();
   },
 
   getStoredUser(): UserProfile | null {
@@ -54,52 +134,7 @@ export const rushApi = {
     }
   },
 
-  async request<T>(path: string, options: RequestInit = {}): Promise<T> {
-    const token = this.getToken();
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...((options.headers as Record<string, string>) || {})
-    };
-
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-
-    const response = await fetch(path, {
-      ...options,
-      headers
-    });
-
-    let data: any = {};
-    let rawText = '';
-    try {
-      rawText = await response.text();
-      data = JSON.parse(rawText);
-    } catch {
-      data = {};
-    }
-
-    if (!response.ok) {
-      if (response.status === 401) {
-        // Token expired or invalid on server - auto purge local session
-        this.clearSession();
-      }
-
-      // Check all possible error shapes
-      const errorMsg =
-        data.error ||
-        data.message ||
-        data.msg ||
-        (response.status === 404
-          ? 'API endpoint not reachable. Please verify server routing.'
-          : response.status === 500
-          ? (data.error || 'Server error processing registration. Please try again.')
-          : `Request failed with status ${response.status}`);
-
-      throw new Error(errorMsg);
-    }
-    return data;
-  },
+  request: rushRequest,
 
   // Auth
   async register(params: {
@@ -111,7 +146,7 @@ export const rushApi = {
     verificationToken?: string;
     firestoreBackup?: any;
   }) {
-    const res = await this.request<{
+    const res = await rushRequest<{
       success: boolean;
       user: UserProfile;
       token: string;
@@ -128,7 +163,7 @@ export const rushApi = {
   },
 
   async requestServerCode(mobile: string) {
-    return this.request<{
+    return rushRequest<{
       success: boolean;
       challengeId: string;
       serverCode: string;
@@ -140,7 +175,7 @@ export const rushApi = {
   },
 
   async verifyServerCode(mobile: string, challengeId: string, code: string) {
-    return this.request<{
+    return rushRequest<{
       success: boolean;
       verificationToken: string;
       expiresAt: number;
@@ -154,7 +189,7 @@ export const rushApi = {
     try {
       const cleanMobile = (mobile || '').replace(/\D/g, '');
       if (cleanMobile.length < 10) return false;
-      const res = await this.request<{ success: boolean; exists: boolean }>(
+      const res = await rushRequest<{ success: boolean; exists: boolean }>(
         `/api/rush/auth/exists/${encodeURIComponent(cleanMobile)}`
       );
       return Boolean(res.exists);
@@ -170,7 +205,7 @@ export const rushApi = {
     verificationToken?: string,
     firestoreBackup?: any
   ) {
-    const res = await this.request<{
+    const res = await rushRequest<{
       success: boolean;
       user: UserProfile;
       token: string;
@@ -207,7 +242,7 @@ export const rushApi = {
       config: RushPayPlatformConfig;
     };
   }> {
-    return this.request('/api/rush/user/sync-backup', {
+    return rushRequest('/api/rush/user/sync-backup', {
       method: 'POST',
       body: JSON.stringify({ firestoreBackup })
     });
@@ -215,7 +250,7 @@ export const rushApi = {
 
   async logout() {
     try {
-      await this.request('/api/rush/auth/logout', { method: 'POST' });
+      await rushRequest('/api/rush/auth/logout', { method: 'POST' });
     } catch (e) {
       // Ignored: If session already expired on server, local clean up still completes
       console.warn('Logout network notification finished or session already purged:', e);
@@ -243,7 +278,7 @@ export const rushApi = {
     rates: ExchangeRateConfig;
     config: RushPayPlatformConfig;
   }> {
-    const res = await this.request<{
+    const res = await rushRequest<{
       success: boolean;
       data: {
         profile: UserProfile;
@@ -269,7 +304,7 @@ export const rushApi = {
 
   // PIN
   async setPin(pin: string) {
-    return this.request<{ success: boolean; message: string }>('/api/rush/user/pin', {
+    return rushRequest<{ success: boolean; message: string }>('/api/rush/user/pin', {
       method: 'POST',
       body: JSON.stringify({ pin })
     });
@@ -277,7 +312,7 @@ export const rushApi = {
 
   // Update Profile Username Permanently on Server
   async updateProfile(params: { fullName: string }): Promise<{ success: boolean; message: string; profile: UserProfile }> {
-    const res = await this.request<{ success: boolean; message: string; profile: UserProfile }>('/api/rush/user/profile', {
+    const res = await rushRequest<{ success: boolean; message: string; profile: UserProfile }>('/api/rush/user/profile', {
       method: 'PUT',
       body: JSON.stringify(params)
     });
@@ -300,7 +335,7 @@ export const rushApi = {
     referrerCode?: string;
     rewardPaise?: number;
   }> {
-    const res = await this.request<{
+    const res = await rushRequest<{
       success: boolean;
       message: string;
       profile: UserProfile;
@@ -334,14 +369,14 @@ export const rushApi = {
     savedWallets?: RegisteredSettlementWallet[];
     deleteWalletId?: string;
   }): Promise<{ success: boolean; message: string; profile: UserProfile }> {
-    return this.request('/api/rush/user/wallet-settings', {
+    return rushRequest('/api/rush/user/wallet-settings', {
       method: 'POST',
       body: JSON.stringify(params)
     });
   },
 
   async deleteSavedWallet(walletId: string): Promise<{ success: boolean; message: string; profile: UserProfile }> {
-    return this.request(`/api/rush/user/wallet-settings/${encodeURIComponent(walletId)}`, {
+    return rushRequest(`/api/rush/user/wallet-settings/${encodeURIComponent(walletId)}`, {
       method: 'DELETE'
     });
   },
@@ -353,14 +388,14 @@ export const rushApi = {
     notes?: string;
     planLevel?: string;
   }): Promise<{ success: boolean; order: BuyOrder; message: string; serverNow?: string }> {
-    return this.request('/api/rush/orders/buy', {
+    return rushRequest('/api/rush/orders/buy', {
       method: 'POST',
       body: JSON.stringify(params)
     });
   },
 
   async expireBuyOrder(orderId: string): Promise<{ success: boolean; order: BuyOrder; failed: boolean }> {
-    return this.request(`/api/rush/orders/${orderId}/expire`, {
+    return rushRequest(`/api/rush/orders/${orderId}/expire`, {
       method: 'POST'
     });
   },
@@ -373,7 +408,7 @@ export const rushApi = {
     order: BuyOrder;
     message?: string;
   }> {
-    return this.request(`/api/rush/orders/${orderId}/check-gateway-status`, {
+    return rushRequest(`/api/rush/orders/${orderId}/check-gateway-status`, {
       method: 'POST'
     });
   },
@@ -382,7 +417,7 @@ export const rushApi = {
     orderId: string,
     params: { paymentRef: string; gatewayPaymentId?: string }
   ): Promise<{ success: boolean; autoApproved?: boolean; order: BuyOrder; message: string }> {
-    return this.request(`/api/rush/orders/${orderId}/confirm-payment`, {
+    return rushRequest(`/api/rush/orders/${orderId}/confirm-payment`, {
       method: 'POST',
       body: JSON.stringify(params)
     });
@@ -401,7 +436,7 @@ export const rushApi = {
     };
     pin: string;
   }): Promise<{ success: boolean; withdrawal: SellWithdrawRequest; message: string }> {
-    return this.request('/api/rush/withdrawals/create', {
+    return rushRequest('/api/rush/withdrawals/create', {
       method: 'POST',
       body: JSON.stringify(params)
     });
@@ -418,7 +453,7 @@ export const rushApi = {
       bankName?: string;
     };
   }): Promise<{ success: boolean; withdrawal: SellWithdrawRequest; serverNow?: string; message: string }> {
-    return this.request('/api/rush/withdrawals/quick-request', {
+    return rushRequest('/api/rush/withdrawals/quick-request', {
       method: 'POST',
       body: JSON.stringify(params)
     });
@@ -427,21 +462,21 @@ export const rushApi = {
   async expireWithdrawal(
     withdrawalId: string
   ): Promise<{ success: boolean; withdrawal: SellWithdrawRequest; failed: boolean }> {
-    return this.request(`/api/rush/withdrawals/${withdrawalId}/expire`, {
+    return rushRequest(`/api/rush/withdrawals/${withdrawalId}/expire`, {
       method: 'POST'
     });
   },
 
   // Claim 1st Deposit Bonus (₹150)
   async claimFirstDepositReward(): Promise<{ success: boolean; message: string; rewardPaise: number; newBalancePaise: number }> {
-    return this.request('/api/rush/user/claim-first-deposit', {
+    return rushRequest('/api/rush/user/claim-first-deposit', {
       method: 'POST'
     });
   },
 
   // 7-Day Daily 10 Orders Task Progress & Claim (₹700 total, ₹100/day)
   async getTaskProgress(): Promise<{ success: boolean; taskProgress: TaskProgressStatus }> {
-    return this.request('/api/rush/user/task');
+    return rushRequest('/api/rush/user/task');
   },
 
   async claimTaskReward(day?: number): Promise<{
@@ -452,7 +487,7 @@ export const rushApi = {
     newBalancePaise: number;
     taskProgress: TaskProgressStatus;
   }> {
-    return this.request('/api/rush/user/task/claim', {
+    return rushRequest('/api/rush/user/task/claim', {
       method: 'POST',
       body: JSON.stringify(typeof day === 'number' ? { day } : {})
     });
@@ -460,7 +495,7 @@ export const rushApi = {
 
   // Order Completion Reward System (10/20/30/40/50 orders -> ₹10/₹20/₹30/₹40/₹100)
   async getOrderRewards(): Promise<{ success: boolean; orderRewards: OrderRewardsStatus }> {
-    return this.request('/api/rush/user/order-rewards');
+    return rushRequest('/api/rush/user/order-rewards');
   },
 
   async claimOrderMilestoneReward(milestoneId: string): Promise<{
@@ -472,7 +507,7 @@ export const rushApi = {
     newBalancePaise: number;
     orderRewards: OrderRewardsStatus;
   }> {
-    return this.request('/api/rush/user/order-rewards/claim', {
+    return rushRequest('/api/rush/user/order-rewards/claim', {
       method: 'POST',
       body: JSON.stringify({ milestoneId })
     });
@@ -480,7 +515,7 @@ export const rushApi = {
 
   // Daily Login Monthly Reward (₹10/day if >= 1 completed order today)
   async getDailyLogin(): Promise<{ success: boolean; dailyLogin: DailyLoginStatus }> {
-    return this.request('/api/rush/user/daily-login');
+    return rushRequest('/api/rush/user/daily-login');
   },
 
   async claimDailyLogin(): Promise<{
@@ -492,21 +527,21 @@ export const rushApi = {
     newBalancePaise: number;
     dailyLogin: DailyLoginStatus;
   }> {
-    return this.request('/api/rush/user/daily-login/claim', {
+    return rushRequest('/api/rush/user/daily-login/claim', {
       method: 'POST'
     });
   },
 
   // Unified Buy RP & Sell RP Order History
   async getUserOrders(): Promise<{ success: boolean; orders: UnifiedOrderRecord[] }> {
-    return this.request('/api/rush/user/orders');
+    return rushRequest('/api/rush/user/orders');
   },
   async getPublicInfo(): Promise<{
     rates: ExchangeRateConfig;
     config: RushPayPlatformConfig;
   }> {
     try {
-      const res = await this.request<{
+      const res = await rushRequest<{
         success: boolean;
         rates: ExchangeRateConfig;
         config: RushPayPlatformConfig;
@@ -551,52 +586,29 @@ export const rushApi = {
   },
 
   // --- COMPREHENSIVE RAZY PAY ADMIN CLIENT APIS ---
-  async adminRequest<T>(path: string, adminToken: string, options: RequestInit = {}): Promise<T> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-      ...((options.headers as Record<string, string>) || {})
-    };
-
-    const res = await fetch(path, {
-      ...options,
-      headers
-    });
-
-    let data: any = {};
-    try {
-      data = await res.json();
-    } catch {
-      data = {};
-    }
-
-    if (!res.ok) {
-      throw new Error(data.error || data.message || `Request failed with status ${res.status}`);
-    }
-    return data;
-  },
+  adminRequest: rushAdminRequest,
 
   async getAdminDashboard(adminToken: string) {
-    return this.adminRequest<{ success: boolean; data: any }>('/api/rush/admin/dashboard', adminToken);
+    return rushAdminRequest<{ success: boolean; data: any }>('/api/rush/admin/dashboard', adminToken);
   },
 
   async getAdminOverview(adminToken: string) {
-    return this.adminRequest<any>('/api/rush/admin/overview', adminToken);
+    return rushAdminRequest<any>('/api/rush/admin/overview', adminToken);
   },
 
   async getAllUsers(adminToken: string) {
-    return this.adminRequest<{ success: boolean; users: any[] }>('/api/rush/admin/users', adminToken);
+    return rushAdminRequest<{ success: boolean; users: any[] }>('/api/rush/admin/users', adminToken);
   },
 
   async updateUserStatus(adminToken: string, userId: string, status: 'active' | 'suspended' | 'blocked', reason?: string) {
-    return this.adminRequest<{ success: boolean; profile: any }>(`/api/rush/admin/users/${userId}/status`, adminToken, {
+    return rushAdminRequest<{ success: boolean; profile: any }>(`/api/rush/admin/users/${userId}/status`, adminToken, {
       method: 'PUT',
       body: JSON.stringify({ status, reason })
     });
   },
 
   async changeUserPassword(adminToken: string, userId: string, newPassword: string) {
-    return this.adminRequest<{
+    return rushAdminRequest<{
       success: boolean;
       message?: string;
       profile: any;
@@ -609,134 +621,134 @@ export const rushApi = {
   },
 
   async adjustUserWallet(adminToken: string, userId: string, deltaPaise: number, reason: string) {
-    return this.adminRequest<{ success: boolean; wallet: any; transactionId: string; userSnapshot?: any }>(`/api/rush/admin/users/${userId}/adjust-wallet`, adminToken, {
+    return rushAdminRequest<{ success: boolean; wallet: any; transactionId: string; userSnapshot?: any }>(`/api/rush/admin/users/${userId}/adjust-wallet`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ deltaPaise, reason })
     });
   },
 
   async getAllBuyOrders(adminToken: string) {
-    return this.adminRequest<{ success: boolean; orders: BuyOrder[] }>('/api/rush/admin/buy-orders', adminToken);
+    return rushAdminRequest<{ success: boolean; orders: BuyOrder[] }>('/api/rush/admin/buy-orders', adminToken);
   },
 
   async approveBuyOrder(adminToken: string, orderId: string, utr?: string) {
-    return this.adminRequest<{ success: boolean; order: BuyOrder; userSnapshot?: any }>(`/api/rush/admin/buy-orders/${orderId}/approve`, adminToken, {
+    return rushAdminRequest<{ success: boolean; order: BuyOrder; userSnapshot?: any }>(`/api/rush/admin/buy-orders/${orderId}/approve`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ utr })
     });
   },
 
   async rejectBuyOrder(adminToken: string, orderId: string, reason: string) {
-    return this.adminRequest<{ success: boolean; order: BuyOrder }>(`/api/rush/admin/buy-orders/${orderId}/reject`, adminToken, {
+    return rushAdminRequest<{ success: boolean; order: BuyOrder }>(`/api/rush/admin/buy-orders/${orderId}/reject`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ reason })
     });
   },
 
   async getAllSellOrders(adminToken: string) {
-    return this.adminRequest<{ success: boolean; withdrawals: SellWithdrawRequest[] }>('/api/rush/admin/sell-orders', adminToken);
+    return rushAdminRequest<{ success: boolean; withdrawals: SellWithdrawRequest[] }>('/api/rush/admin/sell-orders', adminToken);
   },
 
   async processSellOrder(adminToken: string, withdrawalId: string, status: 'processing' | 'completed' | 'failed' | 'rejected', reason?: string, providerRef?: string) {
-    return this.adminRequest<{ success: boolean; withdrawal: SellWithdrawRequest; userSnapshot?: any }>(`/api/rush/admin/sell-orders/${withdrawalId}/process`, adminToken, {
+    return rushAdminRequest<{ success: boolean; withdrawal: SellWithdrawRequest; userSnapshot?: any }>(`/api/rush/admin/sell-orders/${withdrawalId}/process`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ status, reason, providerRef })
     });
   },
 
   async getAllWallets(adminToken: string) {
-    return this.adminRequest<{ success: boolean; wallets: any[] }>('/api/rush/admin/wallets', adminToken);
+    return rushAdminRequest<{ success: boolean; wallets: any[] }>('/api/rush/admin/wallets', adminToken);
   },
 
   async freezeWallet(adminToken: string, userId: string, isFrozen: boolean, reason?: string) {
-    return this.adminRequest<{ success: boolean; isFrozen: boolean }>(`/api/rush/admin/wallets/${userId}/freeze`, adminToken, {
+    return rushAdminRequest<{ success: boolean; isFrozen: boolean }>(`/api/rush/admin/wallets/${userId}/freeze`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ isFrozen, reason })
     });
   },
 
   async getPaymentSettings(adminToken: string) {
-    return this.adminRequest<{ success: boolean; config: RushPayPlatformConfig; recentBuyOrders: BuyOrder[]; recentWithdrawals: SellWithdrawRequest[]; settlementUpi: string; merchantName: string }>('/api/rush/admin/payments', adminToken);
+    return rushAdminRequest<{ success: boolean; config: RushPayPlatformConfig; recentBuyOrders: BuyOrder[]; recentWithdrawals: SellWithdrawRequest[]; settlementUpi: string; merchantName: string }>('/api/rush/admin/payments', adminToken);
   },
 
   async updatePaymentSettings(adminToken: string, data: Partial<RushPayPlatformConfig>) {
-    return this.adminRequest<{ success: boolean; config: RushPayPlatformConfig }>('/api/rush/admin/payments/settings', adminToken, {
+    return rushAdminRequest<{ success: boolean; config: RushPayPlatformConfig }>('/api/rush/admin/payments/settings', adminToken, {
       method: 'POST',
       body: JSON.stringify(data)
     });
   },
 
   async verifyUtr(adminToken: string, utr: string) {
-    return this.adminRequest<{ success: boolean; utr: string; isValidFormat: boolean; isDuplicate: boolean; matchedOrderId?: string; message: string }>('/api/rush/admin/payments/verify-utr', adminToken, {
+    return rushAdminRequest<{ success: boolean; utr: string; isValidFormat: boolean; isDuplicate: boolean; matchedOrderId?: string; message: string }>('/api/rush/admin/payments/verify-utr', adminToken, {
       method: 'POST',
       body: JSON.stringify({ utr })
     });
   },
 
   async getWebsiteSettings(adminToken: string) {
-    return this.adminRequest<{ success: boolean; config: RushPayPlatformConfig; rates: ExchangeRateConfig }>('/api/rush/admin/settings', adminToken);
+    return rushAdminRequest<{ success: boolean; config: RushPayPlatformConfig; rates: ExchangeRateConfig }>('/api/rush/admin/settings', adminToken);
   },
 
   async updateWebsiteSettings(adminToken: string, data: { config?: Partial<RushPayPlatformConfig>; rates?: Partial<ExchangeRateConfig> }) {
-    return this.adminRequest<{ success: boolean; message: string; config?: RushPayPlatformConfig; rates?: ExchangeRateConfig }>('/api/rush/admin/settings', adminToken, {
+    return rushAdminRequest<{ success: boolean; message: string; config?: RushPayPlatformConfig; rates?: ExchangeRateConfig }>('/api/rush/admin/settings', adminToken, {
       method: 'PUT',
       body: JSON.stringify(data)
     });
   },
 
   async getNotifications(adminToken: string) {
-    return this.adminRequest<{ success: boolean; notifications: any[] }>('/api/rush/admin/notifications', adminToken);
+    return rushAdminRequest<{ success: boolean; notifications: any[] }>('/api/rush/admin/notifications', adminToken);
   },
 
   async sendNotification(adminToken: string, data: { targetType: 'all' | 'user'; targetUserId?: string; targetUserName?: string; title: string; message: string; type?: string }) {
-    return this.adminRequest<{ success: boolean; notification: any }>('/api/rush/admin/notifications', adminToken, {
+    return rushAdminRequest<{ success: boolean; notification: any }>('/api/rush/admin/notifications', adminToken, {
       method: 'POST',
       body: JSON.stringify(data)
     });
   },
 
   async getReports(adminToken: string) {
-    return this.adminRequest<{ success: boolean; reports: any }>('/api/rush/admin/reports', adminToken);
+    return rushAdminRequest<{ success: boolean; reports: any }>('/api/rush/admin/reports', adminToken);
   },
 
   async getStaff(adminToken: string) {
-    return this.adminRequest<{ success: boolean; staff: any[] }>('/api/rush/admin/staff', adminToken);
+    return rushAdminRequest<{ success: boolean; staff: any[] }>('/api/rush/admin/staff', adminToken);
   },
 
   async createStaff(adminToken: string, data: { username: string; fullName: string; email: string; role: string; permissions?: string[] }) {
-    return this.adminRequest<{ success: boolean; account: any }>('/api/rush/admin/staff', adminToken, {
+    return rushAdminRequest<{ success: boolean; account: any }>('/api/rush/admin/staff', adminToken, {
       method: 'POST',
       body: JSON.stringify(data)
     });
   },
 
   async updateStaffStatus(adminToken: string, staffId: string, status: 'active' | 'suspended') {
-    return this.adminRequest<{ success: boolean; account: any }>(`/api/rush/admin/staff/${staffId}/status`, adminToken, {
+    return rushAdminRequest<{ success: boolean; account: any }>(`/api/rush/admin/staff/${staffId}/status`, adminToken, {
       method: 'PUT',
       body: JSON.stringify({ status })
     });
   },
 
   async getSupportTickets(adminToken: string) {
-    return this.adminRequest<{ success: boolean; tickets: any[] }>('/api/rush/admin/tickets', adminToken);
+    return rushAdminRequest<{ success: boolean; tickets: any[] }>('/api/rush/admin/tickets', adminToken);
   },
 
   async replyTicket(adminToken: string, ticketId: string, message: string) {
-    return this.adminRequest<{ success: boolean; ticket: any }>(`/api/rush/admin/tickets/${ticketId}/reply`, adminToken, {
+    return rushAdminRequest<{ success: boolean; ticket: any }>(`/api/rush/admin/tickets/${ticketId}/reply`, adminToken, {
       method: 'POST',
       body: JSON.stringify({ message })
     });
   },
 
   async updateTicketStatus(adminToken: string, ticketId: string, status: 'open' | 'in_progress' | 'resolved' | 'closed') {
-    return this.adminRequest<{ success: boolean; ticket: any }>(`/api/rush/admin/tickets/${ticketId}/status`, adminToken, {
+    return rushAdminRequest<{ success: boolean; ticket: any }>(`/api/rush/admin/tickets/${ticketId}/status`, adminToken, {
       method: 'PUT',
       body: JSON.stringify({ status })
     });
   },
 
   async getAuditLogs(adminToken: string) {
-    return this.adminRequest<{ success: boolean; logs: any[] }>('/api/rush/admin/logs', adminToken);
+    return rushAdminRequest<{ success: boolean; logs: any[] }>('/api/rush/admin/logs', adminToken);
   },
 
   async reviewWithdrawal(

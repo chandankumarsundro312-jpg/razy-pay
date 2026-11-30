@@ -143,6 +143,7 @@ export interface SellWithdrawRequest {
 }
 
 export type LedgerEntryType =
+  | 'WELCOME_BONUS'
   | 'DEPOSIT_CREDIT'
   | 'BUY_CREDIT'
   | 'SELL_HOLD'

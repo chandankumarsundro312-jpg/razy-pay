@@ -45,6 +45,26 @@ function stripUndefinedDeep<T>(value: T): T {
   return clean as T;
 }
 
+// Per-document fingerprint cache to avoid redundant duplicate Firestore writes on polling
+const syncedDocFingerprints = new Map<string, string>();
+
+async function setDocIfChanged(pathKey: string, ref: ReturnType<typeof doc>, payload: Record<string, any>): Promise<void> {
+  const clean = stripUndefinedDeep(payload);
+  let fingerprint = '';
+  try {
+    fingerprint = JSON.stringify(clean);
+  } catch {
+    fingerprint = '';
+  }
+  if (fingerprint && syncedDocFingerprints.get(pathKey) === fingerprint) {
+    return;
+  }
+  await setDoc(ref, clean, { merge: true });
+  if (fingerprint) {
+    syncedDocFingerprints.set(pathKey, fingerprint);
+  }
+}
+
 // Phones
 export async function syncPhoneToFirestore(phone: PhoneListing): Promise<void> {
   try {
@@ -129,6 +149,11 @@ export async function syncUserToFirestore(
     if (!db || !userRecord || !userRecord.profile?.id) return;
     const userId = userRecord.profile.id;
     const cleanMobile = String(userRecord.profile.mobile || '').replace(/\D/g, '');
+    const stableTimestamp =
+      userRecord.wallet?.updatedAt ||
+      userRecord.profile.lastLoginAt ||
+      userRecord.profile.createdAt ||
+      new Date().toISOString();
     const payload: Record<string, any> = {
       id: userId,
       mobile: cleanMobile,
@@ -136,14 +161,14 @@ export async function syncUserToFirestore(
       referredBy: userRecord.profile.referredBy || null,
       profile: userRecord.profile,
       wallet: userRecord.wallet,
-      updatedAt: new Date().toISOString()
+      updatedAt: stableTimestamp
     };
     if (extra?.verifierSalt && extra?.verifierHash) {
       payload.verifierSalt = extra.verifierSalt;
       payload.verifierHash = extra.verifierHash;
     }
 
-    await setDoc(doc(db, 'users', userId), stripUndefinedDeep(payload), { merge: true });
+    await setDocIfChanged(`users/${userId}`, doc(db, 'users', userId), payload);
 
     if (cleanMobile.length >= 10) {
       const credPayload: Record<string, any> = {
@@ -151,13 +176,13 @@ export async function syncUserToFirestore(
         mobile: cleanMobile,
         fullName: userRecord.profile.fullName || '',
         referralCode: userRecord.profile.referralCode || '',
-        updatedAt: payload.updatedAt
+        updatedAt: stableTimestamp
       };
       if (extra?.verifierSalt && extra?.verifierHash) {
         credPayload.verifierSalt = extra.verifierSalt;
         credPayload.verifierHash = extra.verifierHash;
       }
-      await setDoc(doc(db, 'user_credentials', cleanMobile), stripUndefinedDeep(credPayload), { merge: true });
+      await setDocIfChanged(`user_credentials/${cleanMobile}`, doc(db, 'user_credentials', cleanMobile), credPayload);
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${userRecord?.profile?.id}`);
@@ -280,7 +305,7 @@ export async function fetchFullUserBackupFromFirestoreByMobile(mobile: string): 
 export async function syncOrderToFirestore(order: any): Promise<void> {
   try {
     if (!db || !order || !order.id) return;
-    await setDoc(doc(db, 'orders', order.id), stripUndefinedDeep(order), { merge: true });
+    await setDocIfChanged(`orders/${order.id}`, doc(db, 'orders', order.id), order);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `orders/${order?.id}`);
   }
@@ -290,7 +315,7 @@ export async function syncOrderToFirestore(order: any): Promise<void> {
 export async function syncWithdrawalToFirestore(withdrawal: any): Promise<void> {
   try {
     if (!db || !withdrawal || !withdrawal.id) return;
-    await setDoc(doc(db, 'withdrawals', withdrawal.id), stripUndefinedDeep(withdrawal), { merge: true });
+    await setDocIfChanged(`withdrawals/${withdrawal.id}`, doc(db, 'withdrawals', withdrawal.id), withdrawal);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `withdrawals/${withdrawal?.id}`);
   }
@@ -300,7 +325,7 @@ export async function syncWithdrawalToFirestore(withdrawal: any): Promise<void> 
 export async function syncLedgerToFirestore(ledgerEntry: any): Promise<void> {
   try {
     if (!db || !ledgerEntry || !ledgerEntry.id) return;
-    await setDoc(doc(db, 'ledger', ledgerEntry.id), stripUndefinedDeep(ledgerEntry), { merge: true });
+    await setDocIfChanged(`ledger/${ledgerEntry.id}`, doc(db, 'ledger', ledgerEntry.id), ledgerEntry);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `ledger/${ledgerEntry?.id}`);
   }
@@ -334,14 +359,14 @@ export async function fetchNoticesFromFirestore(): Promise<any[]> {
 export async function syncTaskClaimToFirestore(userId: string, taskProgress: any): Promise<void> {
   try {
     if (!db || !userId || !taskProgress) return;
-    await setDoc(
-      doc(db, 'users', userId, 'taskClaims', taskProgress.taskId || 'seven_day_10orders_streak'),
+    const docId = taskProgress.taskId || 'seven_day_10orders_streak';
+    await setDocIfChanged(
+      `users/${userId}/taskClaims/${docId}`,
+      doc(db, 'users', userId, 'taskClaims', docId),
       {
         ...taskProgress,
-        userId,
-        updatedAt: new Date().toISOString()
-      },
-      { merge: true }
+        userId
+      }
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${userId}/taskClaims`);
@@ -352,14 +377,13 @@ export async function syncTaskClaimToFirestore(userId: string, taskProgress: any
 export async function syncOrderRewardClaimToFirestore(userId: string, orderRewards: any): Promise<void> {
   try {
     if (!db || !userId || !orderRewards) return;
-    await setDoc(
+    await setDocIfChanged(
+      `users/${userId}/orderRewardClaims/milestones_summary`,
       doc(db, 'users', userId, 'orderRewardClaims', 'milestones_summary'),
       {
         ...orderRewards,
-        userId,
-        updatedAt: new Date().toISOString()
-      },
-      { merge: true }
+        userId
+      }
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${userId}/orderRewardClaims`);
@@ -371,14 +395,13 @@ export async function syncDailyLoginToFirestore(userId: string, dailyLogin: any)
   try {
     if (!db || !userId || !dailyLogin) return;
     const monthDocId = dailyLogin.monthKey || 'current_month';
-    await setDoc(
+    await setDocIfChanged(
+      `users/${userId}/dailyLoginClaims/${monthDocId}`,
       doc(db, 'users', userId, 'dailyLoginClaims', monthDocId),
       {
         ...dailyLogin,
-        userId,
-        updatedAt: new Date().toISOString()
-      },
-      { merge: true }
+        userId
+      }
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${userId}/dailyLoginClaims`);
@@ -389,13 +412,12 @@ export async function syncDailyLoginToFirestore(userId: string, dailyLogin: any)
 export async function syncReferralToFirestore(referral: any): Promise<void> {
   try {
     if (!db || !referral || !referral.id) return;
-    await setDoc(
+    await setDocIfChanged(
+      `referrals/${referral.id}`,
       doc(db, 'referrals', referral.id),
       {
-        ...referral,
-        updatedAt: new Date().toISOString()
-      },
-      { merge: true }
+        ...referral
+      }
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `referrals/${referral?.id}`);
@@ -407,18 +429,10 @@ export async function syncPlatformSettingsToFirestore(config?: any, rates?: any)
   try {
     if (!db) return;
     if (config) {
-      await setDoc(
-        doc(db, 'settings', 'platformConfig'),
-        { ...config, updatedAt: new Date().toISOString() },
-        { merge: true }
-      );
+      await setDocIfChanged('settings/platformConfig', doc(db, 'settings', 'platformConfig'), { ...config });
     }
     if (rates) {
-      await setDoc(
-        doc(db, 'settings', 'exchangeRates'),
-        { ...rates, updatedAt: new Date().toISOString() },
-        { merge: true }
-      );
+      await setDocIfChanged('settings/exchangeRates', doc(db, 'settings', 'exchangeRates'), { ...rates });
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'settings/platformConfig');
