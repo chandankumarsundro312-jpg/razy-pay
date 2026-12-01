@@ -133,6 +133,7 @@ export interface SellWithdrawRequest {
   updatedAt: string;
   expiresAt?: string;
   isQuickRequest?: boolean;
+  isManualWithdrawal?: boolean;
   payUnits?: number;
   payoutPaise?: number;
   payoutType?: 'upi' | 'bank';
@@ -397,6 +398,7 @@ export interface DailyLoginStatus {
   dailyRewardInr: number;
   requiredOrdersPerDay: number;
   todayOrdersCompleted: number;
+  hasSuccessfulDeposit?: boolean;
   todayEligible: boolean;
   todayClaimed: boolean;
   claimedDaysThisMonth: number;

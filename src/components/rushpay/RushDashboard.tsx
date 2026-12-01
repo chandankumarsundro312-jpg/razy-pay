@@ -527,7 +527,70 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
 
   // Profile / Mine state
   const [showMobile, setShowMobile] = useState<boolean>(true);
-  const [activeProfileModal, setActiveProfileModal] = useState<'newbie' | 'faq' | 'service' | 'transactions' | null>(null);
+  const [activeProfileModal, setActiveProfileModal] = useState<'newbie' | 'faq' | 'service' | 'transactions' | 'changePassword' | null>(null);
+
+  // Self-Service Change Password State (Mine Tab)
+  const [currentPwdInput, setCurrentPwdInput] = useState('');
+  const [newPwdInput, setNewPwdInput] = useState('');
+  const [confirmNewPwdInput, setConfirmNewPwdInput] = useState('');
+  const [showCurrentPwd, setShowCurrentPwd] = useState(false);
+  const [showNewPwd, setShowNewPwd] = useState(false);
+  const [showConfirmNewPwd, setShowConfirmNewPwd] = useState(false);
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
+  const [changePwdError, setChangePwdError] = useState<string | null>(null);
+  const [changePwdSuccess, setChangePwdSuccess] = useState<string | null>(null);
+
+  const handleOpenChangePasswordModal = () => {
+    setCurrentPwdInput('');
+    setNewPwdInput('');
+    setConfirmNewPwdInput('');
+    setShowCurrentPwd(false);
+    setShowNewPwd(false);
+    setShowConfirmNewPwd(false);
+    setChangePwdError(null);
+    setChangePwdSuccess(null);
+    setActiveProfileModal('changePassword');
+  };
+
+  const handleChangePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setChangePwdError(null);
+    setChangePwdSuccess(null);
+
+    if (!currentPwdInput) {
+      setChangePwdError('Please enter your current password.');
+      return;
+    }
+    if (newPwdInput.length < 4 || newPwdInput.length > 128) {
+      setChangePwdError('New password must be between 4 and 128 characters.');
+      return;
+    }
+    if (newPwdInput !== confirmNewPwdInput) {
+      setChangePwdError('New password and Confirm password do not match.');
+      return;
+    }
+    if (newPwdInput === currentPwdInput) {
+      setChangePwdError('New password must be different from your current password.');
+      return;
+    }
+
+    setIsChangingPassword(true);
+    try {
+      const res = await rushApi.changePassword(currentPwdInput, newPwdInput);
+      if (res.syncVerifier) {
+        syncUserToFirestore({ profile, wallet }, res.syncVerifier).catch(() => {});
+      }
+      setChangePwdSuccess(res.message || 'Password changed successfully!');
+      setCurrentPwdInput('');
+      setNewPwdInput('');
+      setConfirmNewPwdInput('');
+      setActionSuccess('Your login password has been updated successfully.');
+    } catch (err: any) {
+      setChangePwdError(err?.message || 'Failed to change password.');
+    } finally {
+      setIsChangingPassword(false);
+    }
+  };
 
   // Security / PIN Setup
   const [newPin, setNewPin] = useState('');
@@ -951,8 +1014,38 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     }
   };
 
-  // Quick Request Withdrawal (Amount > 100 and < Available Balance, 7-min countdown in Record -> Fail)
-  const [requestingWalletId, setRequestingWalletId] = useState<string | null>(null);
+  // Withdrawal State (User enters own UPI ID or Bank details & Amount directly)
+  const [manualWithdrawMethod, setManualWithdrawMethod] = useState<'upi' | 'bank'>('upi');
+  const [manualWithdrawUid, setManualWithdrawUid] = useState<string>(() => {
+    return (profile.upiId || savedWallets[0]?.accountIdentifier || '').trim();
+  });
+  const [manualBankHolder, setManualBankHolder] = useState<string>(() => {
+    return (profile.bankAccount?.holderName || profile.fullName || '').trim();
+  });
+  const [manualBankAccount, setManualBankAccount] = useState<string>(() => {
+    return (profile.bankAccount?.accountNumber || '').trim();
+  });
+  const [manualBankIfsc, setManualBankIfsc] = useState<string>(() => {
+    return (profile.bankAccount?.ifscCode || '').trim().toUpperCase();
+  });
+  const [manualWithdrawAmount, setManualWithdrawAmount] = useState<string>('');
+  const [isSubmittingManualWithdraw, setIsSubmittingManualWithdraw] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!manualWithdrawUid && profile.upiId) {
+      setManualWithdrawUid(profile.upiId);
+    }
+    if (!manualBankAccount && profile.bankAccount?.accountNumber) {
+      setManualBankAccount(profile.bankAccount.accountNumber);
+    }
+    if (!manualBankIfsc && profile.bankAccount?.ifscCode) {
+      setManualBankIfsc(profile.bankAccount.ifscCode.toUpperCase());
+    }
+    if (!manualBankHolder && (profile.bankAccount?.holderName || profile.fullName)) {
+      setManualBankHolder(profile.bankAccount?.holderName || profile.fullName);
+    }
+  }, [profile.upiId, profile.bankAccount?.accountNumber, profile.bankAccount?.ifscCode, profile.bankAccount?.holderName, profile.fullName]);
+
   const [withdrawalClockOffsetMs, setWithdrawalClockOffsetMs] = useState<number>(0);
   const [withdrawalNowMs, setWithdrawalNowMs] = useState<number>(() => Date.now());
   const expiredWithdrawalsTriggeredRef = useRef<Set<string>>(new Set());
@@ -968,7 +1061,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
 
   useEffect(() => {
     const activeTimedWithdrawals = recentWithdrawals.filter(
-      (w) => w.status === 'pending' || w.status === 'under_review' || w.status === 'processing'
+      (w) =>
+        !w.isManualWithdrawal &&
+        Boolean(w.expiresAt) &&
+        (w.status === 'pending' || w.status === 'under_review' || w.status === 'processing')
     );
 
     if (activeTimedWithdrawals.length === 0) return;
@@ -978,11 +1074,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
       setWithdrawalNowMs(adjustedNow);
 
       for (const w of activeTimedWithdrawals) {
-        const expiresAtMs = w.expiresAt
-          ? new Date(w.expiresAt).getTime()
-          : w.createdAt
-          ? new Date(w.createdAt).getTime() + 7 * 60 * 1000
-          : NaN;
+        const expiresAtMs = w.expiresAt ? new Date(w.expiresAt).getTime() : NaN;
         if (
           Number.isFinite(expiresAtMs) &&
           adjustedNow >= expiresAtMs &&
@@ -1031,34 +1123,71 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
     return () => clearInterval(syncTimer);
   }, [isRecordModalOpen, recentWithdrawals]);
 
-  const handleRequestWalletWithdrawal = async (w: RegisteredWallet) => {
+  const handleManualWithdrawalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setActionError(null);
     setActionSuccess(null);
 
-    if (wallet.availablePaise <= 10001) {
-      setActionError('Insufficient balance! Account balance must be above ₹100 to send a withdrawal request.');
+    const isBank = manualWithdrawMethod === 'bank';
+    const cleanUid = manualWithdrawUid.trim();
+    const cleanHolder = manualBankHolder.trim();
+    const cleanAccount = manualBankAccount.replace(/\s+/g, '').trim();
+    const cleanIfsc = manualBankIfsc.replace(/\s+/g, '').toUpperCase().trim();
+
+    if (isBank) {
+      if (cleanHolder.length < 2) {
+        setActionError('Please enter a valid Account Holder Name.');
+        return;
+      }
+      if (!/^[A-Za-z0-9]{6,24}$/.test(cleanAccount)) {
+        setActionError('Please enter a valid Bank Account Number (6–24 digits).');
+        return;
+      }
+      if (!/^[A-Z0-9]{6,15}$/.test(cleanIfsc)) {
+        setActionError('Please enter a valid IFSC Code (e.g. SBIN0001234).');
+        return;
+      }
+    } else if (cleanUid.length < 3) {
+      setActionError('Please enter a valid UPI ID (e.g. 9876543210@ybl).');
       return;
     }
 
+    const parsedAmount = Number(manualWithdrawAmount);
     const availableInr = wallet.availablePaise / 100;
-    const maxInt = Math.ceil(availableInr) - 1; // strictly < availableInr
-    const amountInr =
-      maxInt >= 101
-        ? Math.floor(Math.random() * (maxInt - 101 + 1)) + 101
-        : Number((Math.floor((10000 + wallet.availablePaise) / 2) / 100).toFixed(2));
 
-    setRequestingWalletId(w.id);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 200) {
+      setActionError('Minimum withdrawal amount is ₹200.');
+      return;
+    }
+
+    if (Math.round(parsedAmount * 100) > wallet.availablePaise) {
+      setActionError(
+        `Insufficient balance! Available balance is ₹${availableInr.toLocaleString('en-IN', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2
+        })}.`
+      );
+      return;
+    }
+
+    setIsSubmittingManualWithdraw(true);
     try {
-      const res = await rushApi.createQuickWithdrawalRequest({
-        amountInr,
-        payoutMethod: w.type === 'bank' ? 'bank_neft' : 'upi',
-        destinationAccount: {
-          upiId: w.type === 'upi' ? w.accountIdentifier : undefined,
-          accountHolderName: w.holderName || profile.fullName,
-          accountNumber: w.type === 'bank' ? w.accountIdentifier : undefined,
-          ifscCode: w.ifsc
-        }
-      });
+      const res = await rushApi.createManualWithdrawal(
+        isBank
+          ? {
+              amountInr: parsedAmount,
+              payoutMethod: 'bank',
+              accountHolderName: cleanHolder,
+              accountNumber: cleanAccount,
+              ifscCode: cleanIfsc
+            }
+          : {
+              amountInr: parsedAmount,
+              payoutMethod: 'upi',
+              uidOrUpiId: cleanUid,
+              accountHolderName: profile.fullName
+            }
+      );
 
       if (res.serverNow) {
         setWithdrawalClockOffsetMs(Date.now() - new Date(res.serverNow).getTime());
@@ -1067,14 +1196,20 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
       }
       setWithdrawalNowMs(Date.now());
       syncWithdrawalToFirestore(res.withdrawal).catch(() => {});
+      setManualWithdrawAmount('');
       onRefreshData();
       setRecordHistoryTab('Ongoing');
       setIsRecordModalOpen(true);
-      setActionSuccess(`Withdrawal request for ₹${amountInr.toLocaleString('en-IN')} sent to Admin for approval (7-min timer active).`);
+      setActionSuccess(
+        `Withdrawal request for ₹${parsedAmount.toLocaleString('en-IN', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2
+        })} to ${isBank ? `Bank A/C ${cleanAccount}` : cleanUid} submitted!`
+      );
     } catch (err: any) {
-      setActionError(err.message || 'Failed to create withdrawal request');
+      setActionError(err.message || 'Failed to submit withdrawal request');
     } finally {
-      setRequestingWalletId(null);
+      setIsSubmittingManualWithdraw(false);
     }
   };
 
@@ -1441,7 +1576,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     setBuyHistoryFilter('All');
                     setIsBuyHistoryOpen(true);
                   }}
-                  title="View Buy RP Order History"
+                  title="View Buy Order History"
                   className="px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all shadow-sm cursor-pointer active:scale-95 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700/70"
                 >
                   <History className="w-3.5 h-3.5 text-blue-400" />
@@ -1989,7 +2124,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                     </div>
                     <div>
                       <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
-                        Buy RP History
+                        Buy History
                       </h3>
                     </div>
                   </div>
@@ -2063,7 +2198,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                               <Inbox className="w-8 h-8" />
                             </div>
                             <p className="font-bold text-sm text-slate-400">
-                              No {buyHistoryFilter === 'All' ? '' : `${buyHistoryFilter} `}Buy RP History Yet
+                              No {buyHistoryFilter === 'All' ? '' : `${buyHistoryFilter} `}Buy History Yet
                             </p>
                             {buyHistoryFilter === 'Failed' && (
                               <p className="text-xs text-slate-500 max-w-xs mx-auto">
@@ -2165,7 +2300,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       onClick={() => setIsBuyHistoryOpen(false)}
                       className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider shadow-xl shadow-blue-600/30 transition-all cursor-pointer active:scale-98"
                     >
-                      Back To Buy RP
+                      Back To Buy
                     </button>
                   </div>
                 </div>
@@ -2174,7 +2309,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
           </div>
         )}
 
-        {/* TAB 3: SELL RP SECTION (Mobile-First Responsive Layout) */}
+        {/* TAB 3: MANUAL WITHDRAWAL SECTION (Mobile-First Responsive Layout) */}
         {(activeTab === 'sell' || activeTab === 'withdraw') && (
           <div className="max-w-xl mx-auto space-y-4">
             {/* 1. Today's Overview Card */}
@@ -2196,178 +2331,256 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 </button>
               </div>
 
-              <div className="pt-4">
-                <span className="text-xs text-slate-400 font-medium block">Amount of receipt</span>
-                <div className="text-2xl sm:text-3xl font-black text-white font-mono mt-0.5">
-                  ₹
-                  {(
-                    recentWithdrawals
-                      .filter(
-                        (r) =>
-                          r.status === 'completed' &&
-                          toIstDateKey(r.updatedAt || r.createdAt) === istDateKey
-                      )
-                      .reduce((sum, r) => sum + (r.netAmountPaise || 0), 0) / 100
-                  ).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+              <div className="pt-4 flex items-end justify-between gap-4">
+                <div>
+                  <span className="text-xs text-slate-400 font-medium block">Amount of receipt</span>
+                  <div className="text-2xl sm:text-3xl font-black text-white font-mono mt-0.5">
+                    ₹
+                    {(
+                      recentWithdrawals
+                        .filter(
+                          (r) =>
+                            r.status === 'completed' &&
+                            toIstDateKey(r.updatedAt || r.createdAt) === istDateKey
+                        )
+                        .reduce((sum, r) => sum + (r.netAmountPaise || 0), 0) / 100
+                    ).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <span className="text-[11px] text-slate-400 font-medium block">Available Balance</span>
+                  <div className="text-base sm:text-lg font-black text-emerald-400 font-mono mt-0.5">
+                    ₹{(wallet.availablePaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                  </div>
                 </div>
               </div>
             </div>
 
-            {/* 2. Wallet Information Card: Premium Glass Screen Card */}
-            <div className="rounded-3xl p-5 sm:p-6 shadow-2xl backdrop-blur-2xl bg-white/[0.05] border border-white/15 text-slate-100 space-y-4 relative overflow-hidden">
-              {/* Glass Reflection Highlight Line */}
-              <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/30 to-transparent pointer-events-none" />
+            {/* 2. Manual Withdrawal Card */}
+            <div className="rounded-3xl p-5 sm:p-6 shadow-2xl backdrop-blur-2xl bg-slate-900/95 border border-slate-800 text-slate-100 space-y-5 relative overflow-hidden">
+              <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-blue-400/40 to-transparent pointer-events-none" />
 
-              <div className="flex items-center justify-between pb-3 border-b border-white/10">
+              <div className="flex items-center justify-between pb-3.5 border-b border-slate-800">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-blue-500/20 border border-blue-400/30 text-blue-300 flex items-center justify-center shadow-inner">
-                    <Wallet className="w-4 h-4" />
+                  <div className="w-9 h-9 rounded-xl bg-blue-500/20 border border-blue-400/30 text-blue-300 flex items-center justify-center shadow-inner">
+                    <Banknote className="w-4.5 h-4.5" />
                   </div>
-                  <h4 className="font-black text-sm text-white tracking-wide">Wallet Information</h4>
+                  <div>
+                    <h4 className="font-black text-sm sm:text-base text-white tracking-tight">
+                      Withdrawal
+                    </h4>
+                    <p className="text-[11px] text-slate-400">
+                      Choose UPI or Bank and enter withdrawal amount
+                    </p>
+                  </div>
                 </div>
-                {savedWallets.length > 0 && (
-                  <div className="flex flex-col items-end gap-1">
-                    <span className="text-[11px] font-bold text-blue-300 bg-blue-500/20 border border-blue-400/30 px-2.5 py-0.5 rounded-full shadow-xs">
-                      {savedWallets.length} Linked
-                    </span>
-                  </div>
-                )}
               </div>
 
-              {savedWallets.length === 0 ? (
-                /* Empty state when no wallet data exists (Glass Panel) */
-                <div className="py-8 text-center space-y-2">
-                  <div className="w-12 h-12 rounded-2xl bg-white/[0.04] border border-white/10 text-slate-400 flex items-center justify-center mx-auto shadow-inner">
-                    <Inbox className="w-6 h-6" />
-                  </div>
-                  <p className="text-sm font-bold text-slate-300">
-                    There is currently no data
-                  </p>
+              <form onSubmit={handleManualWithdrawalSubmit} className="space-y-4">
+                {/* Payout Method Toggle: UPI (Left) | Bank (Right) */}
+                <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-950 border border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setManualWithdrawMethod('upi')}
+                    className={`py-2.5 px-3 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                      manualWithdrawMethod === 'upi'
+                        ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                    <span>UPI</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManualWithdrawMethod('bank')}
+                    className={`py-2.5 px-3 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                      manualWithdrawMethod === 'bank'
+                        ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Building2 className="w-3.5 h-3.5" />
+                    <span>Bank</span>
+                  </button>
                 </div>
-              ) : (
-                /* Display registered wallets list (Translucent Glass Items) */
-                <div className="space-y-3">
-                  {savedWallets.map((w) => (
-                    <div
-                      key={w.id}
-                      className="p-4 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] backdrop-blur-md border border-white/10 hover:border-white/20 flex items-center justify-between gap-3 transition-all shadow-md group"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        {/* Provider Logo Container */}
-                        {(() => {
-                          const vpa = (w.accountIdentifier || '').toLowerCase();
-                          const detectedProvider =
-                            w.provider ||
-                            (vpa.includes('@ybl') || vpa.includes('@ibl') || vpa.includes('@axl')
-                              ? 'phonepe'
-                              : vpa.includes('@paytm') || vpa.includes('@ptyes')
-                              ? 'paytm'
-                              : vpa.includes('@naviaxis') || vpa.includes('navi')
-                              ? 'navi'
-                              : vpa.includes('@ok') || vpa.includes('gpay')
-                              ? 'gpay'
-                              : w.type === 'bank'
-                              ? 'bank'
-                              : 'phonepe');
 
-                          if (detectedProvider === 'phonepe') {
-                            return (
-                              <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-purple-700 to-indigo-600 text-white flex items-center justify-center font-black text-lg shadow-md border border-purple-400/30 shrink-0">
-                                पे
-                              </div>
-                            );
-                          }
-                          if (detectedProvider === 'paytm') {
-                            return (
-                              <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-sky-600 to-blue-500 text-white flex items-center justify-center font-black text-[11px] tracking-tight shadow-md border border-sky-400/30 shrink-0">
-                                Paytm
-                              </div>
-                            );
-                          }
-                          if (detectedProvider === 'navi') {
-                            return (
-                              <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-emerald-600 to-teal-500 text-white flex items-center justify-center font-black text-[11px] tracking-wider uppercase shadow-md border border-emerald-400/30 shrink-0">
-                                Navi
-                              </div>
-                            );
-                          }
-                          if (detectedProvider === 'gpay') {
-                            return (
-                              <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-blue-600 via-indigo-600 to-red-500 text-white flex items-center justify-center font-black text-xs shadow-md border border-blue-400/30 shrink-0">
-                                GPay
-                              </div>
-                            );
-                          }
-                          return (
-                            <div className="w-11 h-11 rounded-2xl bg-slate-800 text-slate-200 flex items-center justify-center font-bold shadow-md border border-slate-700 shrink-0">
-                              <Building2 className="w-5 h-5 text-blue-400" />
-                            </div>
-                          );
-                        })()}
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-sm text-white truncate">{w.title}</span>
-                            {w.isDefault && (
-                              <span className="text-[10px] font-bold text-emerald-300 bg-emerald-500/20 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                                Default
-                              </span>
-                            )}
-                          </div>
-                          <span className="font-mono text-xs text-blue-300 block truncate mt-0.5">{maskSellUpiIdentifier(w.accountIdentifier)}</span>
-                          {w.ifsc && (
-                            <span className="text-[10px] text-slate-400 block truncate">{w.ifsc}</span>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
+                {/* Input 1: UPI ID or Bank Account Details */}
+                {manualWithdrawMethod === 'upi' ? (
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-300 block">
+                      Enter UPI ID
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        required
+                        value={manualWithdrawUid}
+                        onChange={(e) => setManualWithdrawUid(e.target.value)}
+                        placeholder="e.g. 9876543210@ybl"
+                        className="w-full pl-4 pr-10 py-3.5 rounded-2xl bg-slate-950 border border-slate-700/90 text-white font-mono text-sm placeholder:text-slate-500 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+                      />
+                      {manualWithdrawUid && (
                         <button
                           type="button"
-                          onClick={() => handleRequestWalletWithdrawal(w)}
-                          disabled={requestingWalletId === w.id}
-                          className="px-3.5 py-1.5 rounded-xl bg-blue-600/80 hover:bg-blue-600 disabled:opacity-60 text-white text-xs font-bold transition-all border border-blue-400/30 shadow-sm cursor-pointer active:scale-95 flex items-center gap-1.5"
-                        >
-                          {requestingWalletId === w.id ? (
-                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <span>Request</span>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteWallet(w.id)}
-                          title="Remove Wallet"
-                          className="p-1.5 rounded-xl hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition-colors cursor-pointer border border-transparent hover:border-rose-500/30"
+                          onClick={() => setManualWithdrawUid('')}
+                          title="Clear"
+                          className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
                         >
                           <X className="w-4 h-4" />
                         </button>
-                      </div>
+                      )}
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 block">
+                        Account Holder Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={80}
+                        value={manualBankHolder}
+                        onChange={(e) => setManualBankHolder(e.target.value)}
+                        placeholder="Enter account holder name"
+                        className="w-full px-4 py-3 rounded-2xl bg-slate-950 border border-slate-700/90 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 block">
+                        Bank Account Number
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        maxLength={24}
+                        value={manualBankAccount}
+                        onChange={(e) => setManualBankAccount(e.target.value.replace(/[^A-Za-z0-9]/g, '').slice(0, 24))}
+                        placeholder="Enter account number"
+                        className="w-full px-4 py-3 rounded-2xl bg-slate-950 border border-slate-700/90 text-white font-mono text-sm placeholder:text-slate-500 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 block">
+                        IFSC Code
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={15}
+                        value={manualBankIfsc}
+                        onChange={(e) => setManualBankIfsc(e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 15))}
+                        placeholder="e.g. SBIN0001234"
+                        className="w-full px-4 py-3 rounded-2xl bg-slate-950 border border-slate-700/90 text-white font-mono text-sm uppercase tracking-wider placeholder:text-slate-500 placeholder:normal-case placeholder:tracking-normal focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+                      />
+                    </div>
+                  </div>
+                )}
 
-            {/* 3. Add Wallet: Full-Width Blue Button (Only 1 wallet allowed in Sell RP until removed) */}
-            {savedWallets.length === 0 ? (
-              <button
-                type="button"
-                onClick={() => setIsAddWalletOpen(true)}
-                className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm shadow-xl shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98"
-              >
-                <Plus className="w-5 h-5" />
-                <span>Add Wallet</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled
-                className="w-full py-3.5 px-4 rounded-2xl bg-slate-900/80 border border-slate-800 text-slate-400 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-not-allowed"
-              >
-                <Lock className="w-4 h-4 shrink-0 text-slate-500" />
-                <span>Only 1 Wallet Allowed — Remove Existing Wallet to Add New</span>
-              </button>
-            )}
+                {/* Input 2: Withdrawal Amount */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-slate-300">
+                      Withdrawal Amount (₹)
+                    </label>
+                    <span className="text-[11px] text-slate-400 font-mono">
+                      Min ₹200
+                    </span>
+                  </div>
+                  <div className="relative flex items-center">
+                    <span className="absolute left-4 text-slate-400 font-black text-base pointer-events-none">
+                      ₹
+                    </span>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min={200}
+                      step="any"
+                      required
+                      value={manualWithdrawAmount}
+                      onChange={(e) => setManualWithdrawAmount(e.target.value)}
+                      placeholder="Enter amount (min 200)"
+                      className="w-full pl-9 pr-20 py-3.5 rounded-2xl bg-slate-950 border border-slate-700/90 text-white font-mono font-bold text-base placeholder:text-slate-500 placeholder:font-normal focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const maxInr = Math.floor(wallet.availablePaise) / 100;
+                        if (maxInr > 0) {
+                          setManualWithdrawAmount(
+                            Number.isInteger(maxInr) ? String(maxInr) : maxInr.toFixed(2)
+                          );
+                        }
+                      }}
+                      className="absolute right-2.5 px-3 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/35 border border-blue-500/40 text-blue-300 font-black text-[11px] tracking-wider uppercase transition-all cursor-pointer active:scale-95"
+                    >
+                      MAX
+                    </button>
+                  </div>
+
+                  {/* Quick Amount Selector */}
+                  <div className="grid grid-cols-5 gap-1.5 pt-1">
+                    {[200, 500, 1000, 2000, 5000].map((amt) => {
+                      const isSelected = Number(manualWithdrawAmount) === amt;
+                      return (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setManualWithdrawAmount(String(amt))}
+                          className={`py-2 rounded-xl font-mono text-xs font-bold border transition-all cursor-pointer active:scale-95 ${
+                            isSelected
+                              ? 'bg-blue-600 border-blue-400 text-white shadow-md shadow-blue-600/30'
+                              : 'bg-slate-950/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                          }`}
+                        >
+                          ₹{amt >= 1000 ? `${amt / 1000}K` : amt}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Live Payout Summary */}
+                <div className="p-3.5 rounded-2xl bg-slate-950/90 border border-slate-800/90 flex items-center justify-between text-xs">
+                  <div>
+                    <span className="text-slate-400 block text-[11px]">Withdrawal Fee</span>
+                    <span className="font-mono font-bold text-emerald-400">₹0.00 (Free)</span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-slate-400 block text-[11px]">You Will Receive</span>
+                    <span className="font-mono font-black text-base text-white">
+                      ₹
+                      {(Number.isFinite(Number(manualWithdrawAmount)) && Number(manualWithdrawAmount) > 0
+                        ? Number(manualWithdrawAmount)
+                        : 0
+                      ).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Submit Withdrawal Button */}
+                <button
+                  type="submit"
+                  disabled={isSubmittingManualWithdraw || wallet.availablePaise < 20000}
+                  className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-black text-sm tracking-wide shadow-xl shadow-blue-600/30 disabled:shadow-none flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-[0.98]"
+                >
+                  {isSubmittingManualWithdraw ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>Submitting Withdrawal...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-4 h-4" />
+                      <span>Withdraw Now</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            </div>
 
             {/* Add Wallet Registration Modal (Full Screen) */}
             {isAddWalletOpen && (
@@ -2578,20 +2791,19 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 <div className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 max-w-2xl mx-auto w-full space-y-4 text-xs">
                   {(() => {
                     const normalizedWithdrawals = recentWithdrawals.map((r) => {
-                      const expiresAtMs = r.expiresAt
-                        ? new Date(r.expiresAt).getTime()
-                        : r.createdAt
-                        ? new Date(r.createdAt).getTime() + 7 * 60 * 1000
-                        : null;
+                      const hasExpiry = !r.isManualWithdrawal && Boolean(r.expiresAt);
+                      const expiresAtMs = hasExpiry && r.expiresAt ? new Date(r.expiresAt).getTime() : null;
                       const secsLeft =
                         expiresAtMs !== null && Number.isFinite(expiresAtMs)
                           ? Math.max(0, Math.ceil((expiresAtMs - withdrawalNowMs) / 1000))
                           : null;
                       const isTimedOutPending =
+                        hasExpiry &&
                         secsLeft === 0 &&
                         (r.status === 'pending' || r.status === 'under_review' || r.status === 'processing');
                       const effectiveStatus = isTimedOutPending ? 'failed' : r.status;
                       const showCountdown =
+                        hasExpiry &&
                         secsLeft !== null &&
                         secsLeft > 0 &&
                         (effectiveStatus === 'pending' ||
@@ -2680,7 +2892,34 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                                     </span>
                                   </div>
                                   <span className="text-[11px] text-slate-300 font-medium block truncate">
-                                    Account: <strong className="text-white font-mono">{maskSellUpiIdentifier(r.destinationAccount?.upiId || r.destinationAccount?.accountNumber)}</strong>
+                                    {r.payoutType === 'bank' ||
+                                    (!r.destinationAccount?.upiId &&
+                                      !r.destinationUpiId &&
+                                      (r.destinationAccount?.accountNumber || r.bankAccountNumber)) ? (
+                                      <>
+                                        Bank A/C:{' '}
+                                        <strong className="text-white font-mono">
+                                          {r.destinationAccount?.accountNumber || r.bankAccountNumber}
+                                          {(r.destinationAccount?.ifscCode || r.bankIfsc)
+                                            ? ` (${r.destinationAccount?.ifscCode || r.bankIfsc})`
+                                            : ''}
+                                        </strong>
+                                      </>
+                                    ) : (
+                                      <>
+                                        UPI ID:{' '}
+                                        <strong className="text-white font-mono">
+                                          {r.isManualWithdrawal
+                                            ? r.destinationAccount?.upiId ||
+                                              r.destinationUpiId ||
+                                              r.destinationAccount?.accountNumber
+                                            : maskSellUpiIdentifier(
+                                                r.destinationAccount?.upiId ||
+                                                  r.destinationAccount?.accountNumber
+                                              )}
+                                        </strong>
+                                      </>
+                                    )}
                                   </span>
                                   <span className="text-[10px] text-slate-400 font-mono flex items-center gap-1">
                                     <Clock className="w-3 h-3 text-slate-500 shrink-0" />
@@ -2726,7 +2965,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       onClick={() => setIsRecordModalOpen(false)}
                       className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider shadow-xl shadow-blue-600/30 transition-all cursor-pointer active:scale-98"
                     >
-                      Back To Sell Section
+                      Back To Withdrawal
                     </button>
                   </div>
                 </div>
@@ -3232,6 +3471,21 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 <ChevronRight className="w-4 h-4 text-slate-400" />
               </button>
 
+              {/* Change Password */}
+              <button
+                type="button"
+                onClick={handleOpenChangePasswordModal}
+                className="w-full p-4 flex items-center justify-between hover:bg-slate-50 rounded-2xl transition-colors cursor-pointer text-left"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <span className="font-bold text-sm text-slate-800">Change Password</span>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-400" />
+              </button>
+
               {/* Account security hidden per user request */}
 
               {/* Telegram Channel hidden per user request */}
@@ -3246,6 +3500,156 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               <LogOut className="w-4 h-4" />
               <span>Logout</span>
             </button>
+
+            {/* Profile Modal: Change Password (Full Screen) */}
+            {activeProfileModal === 'changePassword' && (
+              <div className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col animate-in fade-in duration-200">
+                <div className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-4 sm:px-6 py-4 flex items-center justify-between shadow-lg">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-blue-500/15 border border-blue-500/30 text-blue-400 flex items-center justify-center shadow-md shadow-blue-500/10">
+                      <Lock className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
+                        Change Password
+                      </h3>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveProfileModal(null)}
+                    className="p-2.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-2xl transition-all cursor-pointer border border-slate-800"
+                    title="Close"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 max-w-md mx-auto w-full">
+                  <form
+                    onSubmit={handleChangePasswordSubmit}
+                    className="p-5 sm:p-6 rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl space-y-4"
+                  >
+                    {changePwdError && (
+                      <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs flex items-start gap-2.5">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+                        <span className="font-medium leading-relaxed">{changePwdError}</span>
+                      </div>
+                    )}
+
+                    {changePwdSuccess && (
+                      <div className="p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-xs flex items-start gap-2.5">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
+                        <span className="font-medium leading-relaxed">{changePwdSuccess}</span>
+                      </div>
+                    )}
+
+                    {/* Current Password */}
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 block">
+                        Current Password
+                      </label>
+                      <div className="relative flex items-center">
+                        <input
+                          type={showCurrentPwd ? 'text' : 'password'}
+                          required
+                          value={currentPwdInput}
+                          onChange={(e) => setCurrentPwdInput(e.target.value)}
+                          placeholder="Enter current password"
+                          className="w-full pl-4 pr-11 py-3.5 rounded-2xl bg-slate-950 border border-slate-700 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowCurrentPwd(!showCurrentPwd)}
+                          className="absolute right-3.5 p-1 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {showCurrentPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* New Password */}
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 block">
+                        New Password
+                      </label>
+                      <div className="relative flex items-center">
+                        <input
+                          type={showNewPwd ? 'text' : 'password'}
+                          required
+                          minLength={4}
+                          maxLength={128}
+                          value={newPwdInput}
+                          onChange={(e) => setNewPwdInput(e.target.value)}
+                          placeholder="Enter new password (min 4 chars)"
+                          className="w-full pl-4 pr-11 py-3.5 rounded-2xl bg-slate-950 border border-slate-700 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNewPwd(!showNewPwd)}
+                          className="absolute right-3.5 p-1 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {showNewPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Confirm New Password */}
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 block">
+                        Confirm New Password
+                      </label>
+                      <div className="relative flex items-center">
+                        <input
+                          type={showConfirmNewPwd ? 'text' : 'password'}
+                          required
+                          minLength={4}
+                          maxLength={128}
+                          value={confirmNewPwdInput}
+                          onChange={(e) => setConfirmNewPwdInput(e.target.value)}
+                          placeholder="Re-enter new password"
+                          className={`w-full pl-4 pr-11 py-3.5 rounded-2xl bg-slate-950 border text-white text-sm placeholder:text-slate-500 focus:outline-none focus:ring-2 ${
+                            confirmNewPwdInput && confirmNewPwdInput !== newPwdInput
+                              ? 'border-rose-500/70 focus:border-rose-400 focus:ring-rose-500/20'
+                              : 'border-slate-700 focus:border-blue-500 focus:ring-blue-500/20'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowConfirmNewPwd(!showConfirmNewPwd)}
+                          className="absolute right-3.5 p-1 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {showConfirmNewPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      {confirmNewPwdInput && confirmNewPwdInput !== newPwdInput && (
+                        <p className="text-[11px] text-rose-400 font-medium pl-1">
+                          Passwords do not match
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isChangingPassword}
+                      className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-black text-xs uppercase tracking-wider shadow-xl shadow-blue-600/30 transition-all cursor-pointer active:scale-[0.98] flex items-center justify-center gap-2"
+                    >
+                      {isChangingPassword ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>Updating Password...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck className="w-4 h-4" />
+                          <span>Update Password</span>
+                        </>
+                      )}
+                    </button>
+                  </form>
+                </div>
+              </div>
+            )}
 
             {/* Profile Modal: Newbie Rewards (Full Screen) */}
             {activeProfileModal === 'newbie' && (
@@ -3707,7 +4111,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
             <span className="text-[10px] tracking-wider uppercase">HOME</span>
           </button>
 
-          {/* 2. BUY RP */}
+          {/* 2. BUY */}
           <button
             type="button"
             onClick={() => setActiveTab('buy')}
@@ -3718,10 +4122,10 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
             }`}
           >
             <ArrowUpRight className="w-5 h-5 mb-0.5" />
-            <span className="text-[10px] tracking-wider uppercase">BUY RP</span>
+            <span className="text-[10px] tracking-wider uppercase">BUY</span>
           </button>
 
-          {/* 3. SELL RP */}
+          {/* 3. WITHDRAW (Manual Withdrawal) */}
           <button
             type="button"
             onClick={() => setActiveTab('sell')}
@@ -3732,7 +4136,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
             }`}
           >
             <ArrowDownLeft className="w-5 h-5 mb-0.5" />
-            <span className="text-[10px] tracking-wider uppercase">SELL RP</span>
+            <span className="text-[10px] tracking-wider uppercase">WITHDRAW</span>
           </button>
 
           {/* 4. MINE (Highlighted when activeTab === 'profile') */}

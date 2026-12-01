@@ -32,8 +32,8 @@ const GUIDE_STEPS: GuideStep[] = [
     iconBg: 'bg-blue-500/15',
     iconColor: 'text-blue-400',
     title: {
-      hi: 'Buy RP – 9% Commission User Guide',
-      en: 'Buy RP – 9% Commission User Guide'
+      hi: 'Buy – 9% Commission User Guide',
+      en: 'Buy – 9% Commission User Guide'
     },
     subtitle: {
       hi: '',
@@ -41,7 +41,7 @@ const GUIDE_STEPS: GuideStep[] = [
     },
     points: {
       hi: [
-        'Open the Buy RP section in your account.',
+        'Open the Buy section in your account.',
         'Select the RP package you want to purchase.',
         'Complete the payment using the available payment method.',
         'Once your payment is successfully verified, RP will be credited to your account.',
@@ -50,7 +50,7 @@ const GUIDE_STEPS: GuideStep[] = [
         'You can check your purchase history, commission and transaction details in your account dashboard.'
       ],
       en: [
-        'Open the Buy RP section in your account.',
+        'Open the Buy section in your account.',
         'Select the RP package you want to purchase.',
         'Complete the payment using the available payment method.',
         'Once your payment is successfully verified, RP will be credited to your account.',
@@ -64,8 +64,8 @@ const GUIDE_STEPS: GuideStep[] = [
       en: 'Note: Commission is calculated on successful and verified purchases only.'
     },
     actionLabel: {
-      hi: 'Buy RP Kholein',
-      en: 'Go to Buy RP'
+      hi: 'Buy Kholein',
+      en: 'Go to Buy'
     },
     actionType: 'buy'
   },

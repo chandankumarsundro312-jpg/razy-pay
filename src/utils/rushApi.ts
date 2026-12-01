@@ -459,6 +459,34 @@ export const rushApi = {
     });
   },
 
+  async createManualWithdrawal(params: {
+    amountInr: number;
+    payoutMethod?: 'upi' | 'bank';
+    uidOrUpiId?: string;
+    accountHolderName?: string;
+    accountNumber?: string;
+    ifscCode?: string;
+  }): Promise<{ success: boolean; withdrawal: SellWithdrawRequest; serverNow?: string; message: string }> {
+    return rushRequest('/api/rush/withdrawals/manual', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  },
+
+  async changePassword(
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{
+    success: boolean;
+    message: string;
+    syncVerifier?: { verifierSalt: string; verifierHash: string };
+  }> {
+    return rushRequest('/api/rush/user/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
+  },
+
   async expireWithdrawal(
     withdrawalId: string
   ): Promise<{ success: boolean; withdrawal: SellWithdrawRequest; failed: boolean }> {

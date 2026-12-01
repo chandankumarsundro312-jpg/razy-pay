@@ -37,7 +37,7 @@ interface HomeFeatureGridProps {
 
 const DEFAULT_TASK_PROGRESS: TaskProgressStatus = {
   taskId: 'seven_day_10orders_streak',
-  title: 'Complete 10 Buy RP Orders Daily (7 Days)',
+  title: 'Complete 10 Buy Orders Daily (7 Days)',
   requiredOrdersPerDay: 10,
   requiredRpPerDay: 10,
   requiredDays: 7,
@@ -554,7 +554,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
               <div className="flex items-center justify-between gap-4">
                 <div>
                   <span className="text-[10px] font-black uppercase tracking-wider text-blue-300 block">
-                    Verified Completed Buy RP Orders
+                    Verified Completed Buy Orders
                   </span>
                   <div className="text-3xl font-black text-white font-mono mt-0.5">
                     {orderRewards.completedOrdersCount}{' '}
@@ -625,7 +625,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
                         </div>
                         <div className="min-w-0">
                           <div className="font-black text-sm text-white truncate">
-                            Complete {m.targetOrders} Buy RP Orders
+                            Complete {m.targetOrders} Buy Orders
                           </div>
                         </div>
                       </div>
@@ -729,54 +729,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 max-w-2xl mx-auto w-full space-y-5 text-xs">
-            {/* Summary Banner */}
-            <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-br from-purple-500/15 via-slate-900 to-slate-950 border border-purple-500/30 shadow-xl space-y-4">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <span className="text-[10px] font-black uppercase tracking-wider text-purple-300 block">
-                    Daily Check-In Reward
-                  </span>
-                  <div className="text-3xl font-black text-white font-mono mt-0.5">
-                    ₹{dailyLogin.dailyRewardInr}.00{' '}
-                    <span className="text-sm font-bold text-slate-400">/ Day</span>
-                  </div>
-                </div>
-                <div className="text-right">
-                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">
-                    {dailyLogin.monthLabel} Earned
-                  </span>
-                  <div className="text-2xl font-black text-emerald-400 font-mono mt-0.5">
-                    ₹{dailyLogin.totalEarnedThisMonthInr}
-                  </div>
-                </div>
-              </div>
-
-              {/* Today's Eligibility Indicator */}
-              <div
-                className={`p-3 rounded-2xl border flex items-center justify-between gap-2 ${
-                  dailyLogin.todayClaimed
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : dailyLogin.todayEligible
-                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
-                    : 'bg-slate-900/90 border-slate-800 text-slate-300'
-                }`}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  {dailyLogin.todayClaimed || dailyLogin.todayEligible ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                  ) : (
-                    <Lock className="w-4 h-4 text-amber-400 shrink-0" />
-                  )}
-                  <span className="font-bold text-[11px] truncate">
-                    {dailyLogin.todayClaimed
-                      ? `Today's ₹${dailyLogin.dailyRewardInr} Daily Login Claimed!`
-                      : dailyLogin.todayEligible
-                      ? `${dailyLogin.todayOrdersCompleted} Order Completed Today — ₹${dailyLogin.dailyRewardInr} Ready!`
-                      : `Complete 1 order today to unlock ₹${dailyLogin.dailyRewardInr}`}
-                  </span>
-                </div>
-              </div>
-            </div>
+            {/* Summary Banner hidden per user request */}
 
             {isLoadingModalData && (
               <div className="flex items-center justify-center gap-2 text-slate-400 py-1">
@@ -842,7 +795,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
                           : d.canClaim
                           ? `Tap to claim ₹${d.rewardInr} for ${d.dateKey}`
                           : d.isToday
-                          ? `Today (${d.dateKey}): Complete 1 order to unlock ₹${d.rewardInr}`
+                          ? `Today (${d.dateKey}): Complete 1 successful deposit to unlock ₹${d.rewardInr}`
                           : d.dateKey
                       }
                       className={`aspect-square rounded-2xl border p-1 flex flex-col items-center justify-center gap-0.5 transition-all relative ${
@@ -888,7 +841,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
 
             {/* Action Buttons */}
             <div className="space-y-2.5 pt-1">
-              {(dailyLogin.todayEligible || dailyLogin.todayClaimed) && (
+              {dailyLogin.todayEligible || dailyLogin.todayClaimed ? (
                 <button
                   type="button"
                   disabled={!dailyLogin.todayEligible || dailyLogin.todayClaimed || isClaimingDailyLogin}
@@ -915,6 +868,18 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
                       <span>CLAIM ₹{dailyLogin.dailyRewardInr} DAILY LOGIN</span>
                     </>
                   )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveModal(null);
+                    onNavigateToBuy();
+                  }}
+                  className="w-full py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider shadow-xl shadow-blue-600/30 transition-all cursor-pointer active:scale-98 flex items-center justify-center gap-2"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span>Complete 1st Deposit to Unlock Daily Reward</span>
                 </button>
               )}
             </div>

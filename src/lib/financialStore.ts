@@ -2697,17 +2697,140 @@ export class FinancialStore {
     return request;
   }
 
+  public createManualWithdrawal(params: {
+    userId: string;
+    amountInr: number;
+    payoutMethod?: 'upi' | 'bank';
+    uidOrUpiId?: string;
+    accountHolderName?: string;
+    accountNumber?: string;
+    ifscCode?: string;
+  }): SellWithdrawRequest {
+    this.expireTimedOutWithdrawals();
+    const user = this.db.users[params.userId];
+    if (!user) throw new Error('User not found');
+    if (user.profile.accountStatus === 'suspended' || user.profile.accountStatus === 'blocked') {
+      throw new Error('Your account/wallet is currently restricted. Contact support.');
+    }
+
+    const isBank = params.payoutMethod === 'bank';
+    const cleanUid = String(params.uidOrUpiId || '').trim();
+    const cleanHolder = String(params.accountHolderName || user.profile.fullName || 'User').trim().slice(0, 80);
+    const cleanAccountNo = String(params.accountNumber || '').replace(/\s+/g, '').trim();
+    const cleanIfsc = String(params.ifscCode || '').replace(/\s+/g, '').toUpperCase().trim();
+
+    if (isBank) {
+      if (cleanHolder.length < 2) {
+        throw new Error('Please enter a valid Account Holder Name.');
+      }
+      if (!/^[A-Za-z0-9]{6,24}$/.test(cleanAccountNo)) {
+        throw new Error('Please enter a valid Bank Account Number (6–24 digits).');
+      }
+      if (!/^[A-Z0-9]{6,15}$/.test(cleanIfsc)) {
+        throw new Error('Please enter a valid IFSC Code (e.g. SBIN0001234).');
+      }
+    } else {
+      if (cleanUid.length < 3 || cleanUid.length > 120) {
+        throw new Error('Please enter a valid UPI ID.');
+      }
+    }
+
+    const grossAmountPaise = Math.round(Number(params.amountInr) * 100);
+    if (!Number.isFinite(grossAmountPaise) || grossAmountPaise < 20000) {
+      throw new Error('Minimum withdrawal amount is ₹200.');
+    }
+    if (grossAmountPaise > user.wallet.availablePaise) {
+      throw new Error(
+        `Insufficient wallet balance. Available: ₹${(user.wallet.availablePaise / 100).toLocaleString('en-IN', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2
+        })}`
+      );
+    }
+
+    const reqId = `WTH-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const nowMs = Date.now();
+    const createdAtIso = new Date(nowMs).toISOString();
+
+    const balBefore = user.wallet.availablePaise;
+    user.wallet.availablePaise -= grossAmountPaise;
+    user.wallet.inReviewPaise += grossAmountPaise;
+    user.wallet.updatedAt = createdAtIso;
+
+    if (isBank) {
+      user.profile.bankAccount = {
+        holderName: cleanHolder,
+        accountNumber: cleanAccountNo,
+        ifscCode: cleanIfsc
+      };
+    } else {
+      user.profile.upiId = cleanUid;
+    }
+
+    const request: SellWithdrawRequest = {
+      id: reqId,
+      userId: user.profile.id,
+      userName: user.profile.fullName,
+      userMobile: user.profile.mobile,
+      unitsToSell: Number((grossAmountPaise / 100).toFixed(2)),
+      rateInrPerUnit: 1,
+      grossAmountPaise,
+      feePaise: 0,
+      netAmountPaise: grossAmountPaise,
+      payoutMethod: isBank ? 'bank_neft' : 'upi',
+      payoutType: isBank ? 'bank' : 'upi',
+      destinationUpiId: isBank ? undefined : cleanUid,
+      bankAccountNumber: isBank ? cleanAccountNo : undefined,
+      bankIfsc: isBank ? cleanIfsc : undefined,
+      bankAccountName: isBank ? cleanHolder : undefined,
+      destinationAccount: isBank
+        ? {
+            accountHolderName: cleanHolder,
+            accountNumber: cleanAccountNo,
+            ifscCode: cleanIfsc
+          }
+        : {
+            upiId: cleanUid,
+            accountHolderName: cleanHolder
+          },
+      status: 'pending',
+      reservedPaise: grossAmountPaise,
+      createdAt: createdAtIso,
+      updatedAt: createdAtIso,
+      isManualWithdrawal: true
+    };
+
+    this.db.withdrawals.unshift(request);
+
+    this.db.ledger.unshift({
+      id: `led_hold_${nowMs}_${crypto.randomBytes(2).toString('hex')}`,
+      userId: user.profile.id,
+      relatedOrderId: reqId,
+      entryType: 'SELL_HOLD',
+      amountPaise: -grossAmountPaise,
+      balanceBeforePaise: balBefore,
+      balanceAfterPaise: user.wallet.availablePaise,
+      description: isBank
+        ? `Withdrawal request ${reqId} to Bank A/C ${cleanAccountNo} (${cleanIfsc})`
+        : `Withdrawal request ${reqId} to ${cleanUid}`,
+      referenceId: reqId,
+      createdAt: createdAtIso
+    });
+
+    this.save();
+    return request;
+  }
+
   public expireTimedOutWithdrawals(nowMs: number = Date.now()): SellWithdrawRequest[] {
     const expired: SellWithdrawRequest[] = [];
     let changed = false;
 
     for (const w of this.db.withdrawals || []) {
+      if (w.isManualWithdrawal || !w.expiresAt) {
+        continue;
+      }
       if (w.status === 'pending' || w.status === 'under_review' || w.status === 'processing') {
-        const expiresAtMs = w.expiresAt
-          ? new Date(w.expiresAt).getTime()
-          : w.createdAt
-          ? new Date(w.createdAt).getTime() + 7 * 60 * 1000
-          : NaN;
+        const expiresAtMs = new Date(w.expiresAt).getTime();
         if (Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs) {
           w.status = 'failed';
           w.adminReason = 'Payout request failed after 7 minutes';
@@ -3477,6 +3600,9 @@ export class FinancialStore {
     const firstDayOfWeek = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
 
     const completedMap = this.getUserCompletedOrdersByDateIst(userId);
+    const hasSuccessfulDeposit = (this.db.orders || []).some(
+      (o) => o.userId === userId && o.status === 'approved'
+    );
     const userClaims = this.db.dailyLoginClaims?.[userId] || {};
     const ledgerClaims = (this.db.ledger || []).filter(
       (l) => l.userId === userId && l.entryType === 'DAILY_LOGIN_REWARD'
@@ -3503,7 +3629,7 @@ export class FinancialStore {
       const ledgerClaimedAt = ledgerByDate.get(dateKey);
       const claimed = Boolean(claimRec || ledgerClaimedAt);
       const claimedAt = claimRec?.claimedAt || ledgerClaimedAt;
-      const canClaim = isToday && ordersCompleted >= REQUIRED_ORDERS_PER_DAY && !claimed;
+      const canClaim = isToday && hasSuccessfulDeposit && !claimed;
 
       if (claimed) claimedDaysThisMonth += 1;
 
@@ -3524,7 +3650,7 @@ export class FinancialStore {
 
     const todayOrdersCompleted = completedMap.get(todayDateKey) || 0;
     const todayClaimed = Boolean(userClaims[todayDateKey] || ledgerByDate.get(todayDateKey));
-    const todayEligible = todayOrdersCompleted >= REQUIRED_ORDERS_PER_DAY;
+    const todayEligible = hasSuccessfulDeposit;
 
     // Count consecutive claimed days ending today (or yesterday if not yet claimed today)
     let currentStreak = 0;
@@ -3557,6 +3683,7 @@ export class FinancialStore {
       dailyRewardInr: DAILY_REWARD_INR,
       requiredOrdersPerDay: REQUIRED_ORDERS_PER_DAY,
       todayOrdersCompleted,
+      hasSuccessfulDeposit,
       todayEligible,
       todayClaimed,
       claimedDaysThisMonth,
@@ -3578,6 +3705,13 @@ export class FinancialStore {
     const user = this.db.users[userId];
     if (!user) throw new Error('User not found');
 
+    const hasSuccessfulDeposit = (this.db.orders || []).some(
+      (o) => o.userId === userId && o.status === 'approved'
+    );
+    if (!hasSuccessfulDeposit) {
+      throw new Error('Complete at least 1 successful deposit first to unlock Daily Reward.');
+    }
+
     if (!this.db.dailyLoginClaims) this.db.dailyLoginClaims = {};
     if (!this.db.dailyLoginClaims[userId]) this.db.dailyLoginClaims[userId] = {};
 
@@ -3597,11 +3731,6 @@ export class FinancialStore {
 
     const completedMap = this.getUserCompletedOrdersByDateIst(userId);
     const todayOrdersCount = completedMap.get(todayDateKey) || 0;
-    if (todayOrdersCount < 1) {
-      throw new Error(
-        'Complete at least 1 order today to unlock today’s ₹10 Daily Login reward.'
-      );
-    }
 
     const rewardPaise = 1000; // ₹10.00
     const rewardInr = 10;
@@ -4080,6 +4209,52 @@ export class FinancialStore {
       targetId: userId,
       targetName: user.profile.fullName,
       details: `Password updated for mobile ${user.profile.mobile}`
+    });
+
+    this.save();
+    return {
+      profile: user.profile,
+      syncVerifier: verifier
+    };
+  }
+
+  public changeUserPassword(userId: string, currentPassword: string, newPassword: string) {
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User not found');
+
+    if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
+      throw new Error('Please enter your current password.');
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 4 || newPassword.length > 128) {
+      throw new Error('New password must be between 4 and 128 characters.');
+    }
+    if (newPassword === currentPassword) {
+      throw new Error('New password must be different from your current password.');
+    }
+
+    const matchesCurrent =
+      Boolean(user.salt && user.passwordHash) &&
+      verifyHashSecret(currentPassword, user.salt, user.passwordHash);
+    if (!matchesCurrent) {
+      throw new Error('Current password is incorrect.');
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashSecret(newPassword, salt);
+    const verifier = computeSyncVerifier(newPassword);
+
+    user.salt = salt;
+    user.passwordHash = passwordHash;
+    user.syncSalt = verifier.verifierSalt;
+    user.syncVerifierHash = verifier.verifierHash;
+
+    this.addAuditLog({
+      adminName: user.profile.fullName || 'User',
+      action: 'User changed own login password',
+      category: 'security',
+      targetId: userId,
+      targetName: user.profile.fullName,
+      details: `Self-service password update completed for mobile ${user.profile.mobile}`
     });
 
     this.save();

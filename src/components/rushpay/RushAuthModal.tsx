@@ -16,7 +16,8 @@ import {
   LogIn,
   Gift,
   ArrowLeft,
-  Zap
+  Zap,
+  MessageCircle
 } from 'lucide-react';
 import { rushApi } from '../../utils/rushApi';
 import { fetchFullUserBackupFromFirestoreByMobile } from '../../lib/firestoreService';
@@ -487,6 +488,21 @@ export const RushAuthModal: React.FC<RushAuthModalProps> = ({
                       {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
+
+                  {/* Login Only: Forgot Password -> Redirects to Telegram Live Agent Chat */}
+                  {!isSignUp && (
+                    <div className="flex justify-end pt-1">
+                      <a
+                        href="https://t.me/RAZYPAYCUSTOMER"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-400 hover:text-blue-300 transition-colors"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>Forgot Password? Live Agent Chat</span>
+                      </a>
+                    </div>
+                  )}
                 </div>
 
                 {/* Sign Up Only: Confirm Password */}

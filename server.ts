@@ -1746,6 +1746,69 @@ app.post("/api/rush/withdrawals/quick-request", requireRushUser, async (req: Req
   }
 });
 
+// 8.1b Manual Withdrawal Request (User enters own UPI ID or Bank details & Amount directly)
+app.post("/api/rush/withdrawals/manual", requireRushUser, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const {
+      amountInr,
+      payoutMethod,
+      uidOrUpiId,
+      accountHolderName,
+      accountNumber,
+      ifscCode
+    } = req.body || {};
+
+    const method: 'upi' | 'bank' = payoutMethod === 'bank' ? 'bank' : 'upi';
+    const numericAmount = Number(amountInr);
+
+    if (!Number.isFinite(numericAmount) || numericAmount < 200) {
+      return res.status(400).json({ error: 'Minimum withdrawal amount is ₹200.' });
+    }
+
+    if (method === 'bank') {
+      const cleanHolder = String(accountHolderName || '').trim();
+      const cleanAcc = String(accountNumber || '').replace(/\s+/g, '').trim();
+      const cleanIfsc = String(ifscCode || '').replace(/\s+/g, '').toUpperCase().trim();
+      if (cleanHolder.length < 2) {
+        return res.status(400).json({ error: 'Please enter a valid Account Holder Name.' });
+      }
+      if (!/^[A-Za-z0-9]{6,24}$/.test(cleanAcc)) {
+        return res.status(400).json({ error: 'Please enter a valid Bank Account Number.' });
+      }
+      if (!/^[A-Z0-9]{6,15}$/.test(cleanIfsc)) {
+        return res.status(400).json({ error: 'Please enter a valid IFSC Code.' });
+      }
+    } else {
+      const cleanUid = String(uidOrUpiId || '').trim();
+      if (cleanUid.length < 3 || cleanUid.length > 120) {
+        return res.status(400).json({ error: 'Please enter a valid UPI ID.' });
+      }
+    }
+
+    const withdrawal = financialStore.createManualWithdrawal({
+      userId: user.profile.id,
+      amountInr: numericAmount,
+      payoutMethod: method,
+      uidOrUpiId: typeof uidOrUpiId === 'string' ? uidOrUpiId.trim() : undefined,
+      accountHolderName: typeof accountHolderName === 'string' ? accountHolderName.trim() : undefined,
+      accountNumber: typeof accountNumber === 'string' ? accountNumber.replace(/\s+/g, '').trim() : undefined,
+      ifscCode: typeof ifscCode === 'string' ? ifscCode.replace(/\s+/g, '').toUpperCase().trim() : undefined
+    });
+
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
+
+    res.status(201).json({
+      success: true,
+      message: `Withdrawal request for ₹${numericAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} submitted!`,
+      withdrawal,
+      serverNow: new Date().toISOString()
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to submit withdrawal request' });
+  }
+});
+
 // 8.2 Auto-Fail Withdrawal Request after 7-Minute Window Expires
 app.post("/api/rush/withdrawals/:id/expire", requireRushUser, async (req: Request, res: Response) => {
   try {
@@ -1894,7 +1957,7 @@ app.post("/api/rush/user/daily-login/claim", requireRushUser, async (req: Reques
   }
 });
 
-// 8.9 Unified Buy RP & Sell RP Order History for Logged-in User
+// 8.9 Unified Buy & Withdraw Order History for Logged-in User
 app.get("/api/rush/user/orders", requireRushUser, (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
@@ -1902,6 +1965,32 @@ app.get("/api/rush/user/orders", requireRushUser, (req: Request, res: Response) 
     res.json({ success: true, orders });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to fetch orders' });
+  }
+});
+
+// 8.10 Self-Service Change Login Password (Authenticated User Only)
+app.post("/api/rush/user/change-password", requireRushUser, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const { currentPassword, newPassword } = req.body || {};
+
+    if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
+      return res.status(400).json({ error: 'Please enter your current password.' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 4 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New password must be between 4 and 128 characters.' });
+    }
+
+    const result = financialStore.changeUserPassword(user.profile.id, currentPassword, newPassword);
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
+
+    res.json({
+      success: true,
+      message: 'Password changed successfully!',
+      syncVerifier: result.syncVerifier
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to change password' });
   }
 });
 

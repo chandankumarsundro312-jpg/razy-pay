@@ -8,7 +8,8 @@ import {
   Smartphone,
   Percent,
   Wallet,
-  Gift
+  Gift,
+  X
 } from 'lucide-react';
 import { ExchangeRateConfig, RushPayPlatformConfig } from '../../types/rushpay';
 import { isRunningInWebViewOrApp } from '../../utils/device';
@@ -111,6 +112,7 @@ export const RushLanding: React.FC<RushLandingProps> = ({
   const displayReferralCode = incomingInvite.code || 'RAZY99';
 
   const [copiedCode, setCopiedCode] = useState(false);
+  const [showWebAuthChoice, setShowWebAuthChoice] = useState(false);
 
   const handleCopyReferralCode = async () => {
     const textToCopy = displayReferralCode;
@@ -148,9 +150,14 @@ export const RushLanding: React.FC<RushLandingProps> = ({
               <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-lg shadow-blue-600/30">
                 <Zap className="w-6 h-6 fill-white" />
               </div>
-              <span className="font-['Outfit',sans-serif] font-black text-xl tracking-tight text-white">
-                RAZY PAY
-              </span>
+              <div className="flex flex-col">
+                <span className="font-['Outfit',sans-serif] font-black text-xl tracking-tight text-white leading-none">
+                  RAZY PAY
+                </span>
+                <span className="text-[11px] font-semibold text-emerald-300/90 leading-tight mt-0.5">
+                  Earn Money Online
+                </span>
+              </div>
             </div>
           </div>
         </header>
@@ -162,18 +169,18 @@ export const RushLanding: React.FC<RushLandingProps> = ({
               <div className="flex flex-col items-center justify-center gap-3 pt-2 max-w-sm mx-auto w-full">
                 <button
                   type="button"
-                  onClick={onOpenLogin}
-                  className="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-sm uppercase tracking-wider shadow-xl shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-white/20"
-                >
-                  <span>LOGIN</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
                   onClick={onOpenRegister}
                   className="w-full py-4 px-6 rounded-2xl bg-slate-900/90 hover:bg-slate-800 text-emerald-300 font-black text-sm uppercase tracking-wider shadow-xl shadow-slate-950/50 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-emerald-500/40"
                 >
                   <span>REGISTER</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenLogin}
+                  className="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-sm uppercase tracking-wider shadow-xl shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-white/20"
+                >
+                  <span>LOGIN</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </div>
@@ -200,8 +207,13 @@ export const RushLanding: React.FC<RushLandingProps> = ({
             <span className="w-9 h-9 rounded-xl bg-yellow-400 text-emerald-950 flex items-center justify-center shadow-md shadow-yellow-400/20 shrink-0">
               <Zap className="w-5 h-5 fill-emerald-950 stroke-emerald-950" />
             </span>
-            <span className="font-['Outfit',sans-serif] font-black text-xl tracking-tight text-white">
-              RAZYPAY
+            <span className="flex flex-col leading-none">
+              <span className="font-['Outfit',sans-serif] font-black text-xl tracking-tight text-white">
+                RAZYPAY
+              </span>
+              <span className="text-[11px] font-semibold text-emerald-300/90 mt-0.5">
+                Earn Money Online
+              </span>
             </span>
           </a>
 
@@ -316,7 +328,7 @@ export const RushLanding: React.FC<RushLandingProps> = ({
                       className="w-full min-h-[52px] py-3.5 px-6 rounded-2xl bg-yellow-400 hover:bg-yellow-300 active:scale-[0.99] text-emerald-950 font-['Outfit',sans-serif] font-black text-base tracking-wide shadow-lg shadow-yellow-400/20 flex items-center justify-center gap-2.5 transition-all whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
                       <Download className="w-5 h-5 shrink-0 stroke-[2.5]" />
-                      <span>Download RAZYPAY APK</span>
+                      <span>Download</span>
                     </a>
 
                     {/* Open Razypay App button hidden per user request */}
@@ -356,6 +368,18 @@ export const RushLanding: React.FC<RushLandingProps> = ({
                         {item.description}
                       </p>
                     )}
+                    {item.index === '04' && (
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowWebAuthChoice(true)}
+                          className="inline-flex items-center justify-center gap-1 px-3 py-1 rounded-lg bg-yellow-400 hover:bg-yellow-300 active:scale-[0.98] text-emerald-950 font-['Outfit',sans-serif] font-bold text-[11px] tracking-wide shadow-sm shadow-yellow-400/20 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                        >
+                          <span>View</span>
+                          <ArrowRight className="w-3 h-3 shrink-0" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -365,6 +389,69 @@ export const RushLanding: React.FC<RushLandingProps> = ({
 
         {/* How to Install section hidden per user request */}
       </main>
+
+      {/* Website-Only Register / Login Page Modal triggered by View button */}
+      {showWebAuthChoice && (
+        <div className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col font-['Plus_Jakarta_Sans',sans-serif] animate-in fade-in duration-200">
+          <header className="sticky top-0 z-40 bg-slate-950/90 backdrop-blur-md border-b border-slate-800/80">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-lg shadow-blue-600/30">
+                  <Zap className="w-6 h-6 fill-white" />
+                </div>
+                <div className="flex flex-col">
+                  <span className="font-['Outfit',sans-serif] font-black text-xl tracking-tight text-white leading-none">
+                    RAZY PAY
+                  </span>
+                  <span className="text-[11px] font-semibold text-emerald-300/90 leading-tight mt-0.5">
+                    Earn Money Online
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowWebAuthChoice(false)}
+                className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 transition-all cursor-pointer active:scale-95"
+                title="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+          </header>
+
+          <section className="relative flex-1 overflow-hidden pt-12 pb-20 lg:pt-20 lg:pb-28">
+            <div className="absolute inset-0 bg-[radial-gradient(ellipse_80%_80%_at_50%_-20%,rgba(37,99,235,0.25),rgba(255,255,255,0))]" />
+            <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+              <div className="max-w-2xl mx-auto text-center space-y-6">
+                <div className="flex flex-col items-center justify-center gap-3 pt-2 max-w-sm mx-auto w-full">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowWebAuthChoice(false);
+                      onOpenRegister();
+                    }}
+                    className="w-full py-4 px-6 rounded-2xl bg-slate-900/90 hover:bg-slate-800 text-emerald-300 font-black text-sm uppercase tracking-wider shadow-xl shadow-slate-950/50 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-emerald-500/40"
+                  >
+                    <span>REGISTER</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowWebAuthChoice(false);
+                      onOpenLogin();
+                    }}
+                    className="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-sm uppercase tracking-wider shadow-xl shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-white/20"
+                  >
+                    <span>LOGIN</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* Footer hidden per user request */}
     </div>
