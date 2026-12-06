@@ -43,7 +43,8 @@ import {
   Copy,
   Download,
   AlertCircle,
-  Headphones
+  Headphones,
+  Share2
 } from 'lucide-react';
 import { rushApi } from '../../utils/rushApi';
 import { api } from '../../utils/api';
@@ -67,7 +68,8 @@ import {
   AdminAuditLog,
   AdminAccount,
   NotificationRecord,
-  SupportTicket
+  SupportTicket,
+  AdminShareEarnOverview
 } from '../../types/rushpay';
 
 interface RazyPayAdminDashboardProps {
@@ -85,6 +87,7 @@ type AdminTab =
   | 'settings'
   | 'notifications'
   | 'reports'
+  | 'share_earn'
   | 'staff'
   | 'live_chat'
   | 'tickets'
@@ -151,6 +154,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
   const [liveChatUnreadCount, setLiveChatUnreadCount] = useState<number>(0);
+  const [shareEarnData, setShareEarnData] = useState<AdminShareEarnOverview | null>(null);
 
   // Chart Timeframe Selection
   const [chartTimeframe, setChartTimeframe] = useState<'daily' | 'weekly' | 'monthly'>('daily');
@@ -164,6 +168,8 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const [sellOrderStatusFilter, setSellOrderStatusFilter] = useState<'all' | 'pending' | 'processing' | 'completed' | 'failed' | 'rejected'>('all');
   const [logFilterCategory, setLogFilterCategory] = useState<string>('all');
   const [logSearch, setLogSearch] = useState('');
+  const [shareUserSearch, setShareUserSearch] = useState('');
+  const [shareLogFilter, setShareLogFilter] = useState<'all' | 'verified' | 'rejected'>('all');
 
   // Modals & Action States
   const [selectedUserForDetail, setSelectedUserForDetail] = useState<{ profile: UserProfile; wallet: WalletBalances } | null>(null);
@@ -262,6 +268,10 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
       // 9. Audit Logs
       const logsRes = await rushApi.getAuditLogs(adminToken).catch(() => null);
       if (logsRes?.logs) setAuditLogs(logsRes.logs);
+
+      // 10. Share & Earn Overview
+      const shareRes = await rushApi.getAdminShareEarn(adminToken).catch(() => null);
+      if (shareRes?.data) setShareEarnData(shareRes.data);
     } catch (err: any) {
       console.error('Error fetching admin data:', err);
       showToast('Some admin modules failed to load. Retrying...', 'error');
@@ -275,16 +285,18 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
     fetchAllData();
     const poll = setInterval(async () => {
       try {
-        const [dashRes, usersRes, buyRes, sellRes] = await Promise.all([
+        const [dashRes, usersRes, buyRes, sellRes, shareRes] = await Promise.all([
           rushApi.getAdminDashboard(adminToken).catch(() => null),
           rushApi.getAllUsers(adminToken).catch(() => null),
           rushApi.getAllBuyOrders(adminToken).catch(() => null),
-          rushApi.getAllSellOrders(adminToken).catch(() => null)
+          rushApi.getAllSellOrders(adminToken).catch(() => null),
+          rushApi.getAdminShareEarn(adminToken).catch(() => null)
         ]);
         if (dashRes?.data) setOverviewData(dashRes.data);
         if (usersRes?.users) setUsersList(usersRes.users);
         if (buyRes?.orders) setBuyOrders(buyRes.orders);
         if (sellRes?.withdrawals) setSellOrders(sellRes.withdrawals);
+        if (shareRes?.data) setShareEarnData(shareRes.data);
       } catch {
         // silent background sync
       }
@@ -991,6 +1003,28 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>Reports & Analytics</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTab('share_earn');
+              setMobileMenuOpen(false);
+            }}
+            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${
+              activeTab === 'share_earn'
+                ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-600/25 font-semibold'
+                : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/50'
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <Share2 className="w-4 h-4 shrink-0" />
+              <span>Share &amp; Earn</span>
+            </div>
+            {(shareEarnData?.totalVerifiedSharesAllUsers ?? 0) > 0 && (
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                {shareEarnData?.totalVerifiedSharesAllUsers}
+              </span>
+            )}
           </button>
 
           <div className="pt-4 px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-blue-400/80">Administration</div>
@@ -2892,6 +2926,267 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
               </div>
             </div>
           )}
+
+          {/* =================================================================
+              TAB 9B: SHARE & EARN ANALYTICS & VERIFICATION LOGS
+             ================================================================= */}
+          {activeTab === 'share_earn' && (() => {
+            const summaries = shareEarnData?.userSummaries ?? [];
+            const filteredSummaries = summaries.filter((u) => {
+              const q = shareUserSearch.trim().toLowerCase();
+              if (!q) return true;
+              return (
+                (u.fullName || '').toLowerCase().includes(q) ||
+                (u.mobile || '').toLowerCase().includes(q) ||
+                (u.referralCode || '').toLowerCase().includes(q)
+              );
+            });
+            const events = (shareEarnData?.recentEvents ?? []).filter((ev) => {
+              if (shareLogFilter !== 'all' && ev.status !== shareLogFilter) return false;
+              const q = shareUserSearch.trim().toLowerCase();
+              if (!q) return true;
+              return (
+                (ev.sharerName || '').toLowerCase().includes(q) ||
+                (ev.sharerMobile || '').toLowerCase().includes(q) ||
+                (ev.shareCode || '').toLowerCase().includes(q) ||
+                (ev.verificationReason || '').toLowerCase().includes(q)
+              );
+            });
+
+            return (
+              <div className="space-y-6 animate-in fade-in duration-200">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-2xl font-black text-white tracking-tight">Share &amp; Earn Overview</h2>
+                    <p className="text-xs text-slate-400">
+                      Track per-user shares, server-verified shares, blocked/duplicate attempts, and ₹1 rewards credited.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={shareUserSearch}
+                        onChange={(e) => setShareUserSearch(e.target.value)}
+                        placeholder="Search user, mobile, code..."
+                        className="pl-8 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 w-56"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={fetchAllData}
+                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Summary KPI Cards */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      Total Share Events
+                    </span>
+                    <div className="text-2xl font-black text-white font-mono">
+                      {shareEarnData?.totalSharesAllUsers ?? 0}
+                    </div>
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-slate-900/90 border border-emerald-500/30 space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                      Verified Shares
+                    </span>
+                    <div className="text-2xl font-black text-emerald-400 font-mono">
+                      {shareEarnData?.totalVerifiedSharesAllUsers ?? 0}
+                    </div>
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-slate-900/90 border border-rose-500/30 space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-rose-400">
+                      Blocked / Rejected
+                    </span>
+                    <div className="text-2xl font-black text-rose-400 font-mono">
+                      {shareEarnData?.totalRejectedSharesAllUsers ?? 0}
+                    </div>
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-slate-900/90 border border-blue-500/30 space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-blue-400">
+                      Total Rewards Paid
+                    </span>
+                    <div className="text-2xl font-black text-blue-300 font-mono">
+                      ₹{shareEarnData?.totalRewardsDistributedInr ?? 0}
+                    </div>
+                  </div>
+                </div>
+
+                {/* User Shares & Rewards Table */}
+                <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+                  <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-black text-white">User Shares &amp; Rewards</h3>
+                      <p className="text-[11px] text-slate-400">
+                        Breakdown of total shares, verified shares, rejected attempts, and rewards per user.
+                      </p>
+                    </div>
+                    <span className="text-xs font-mono text-slate-400">
+                      {filteredSummaries.length} users
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-950/70 text-slate-400 uppercase text-[10px] tracking-wider border-b border-slate-800">
+                          <th className="py-3 px-4">User</th>
+                          <th className="py-3 px-4">Share Code</th>
+                          <th className="py-3 px-4 text-right">Total Shares</th>
+                          <th className="py-3 px-4 text-right">Verified Shares</th>
+                          <th className="py-3 px-4 text-right">Rejected</th>
+                          <th className="py-3 px-4 text-right">Rewards (₹)</th>
+                          <th className="py-3 px-4 text-right">Last Share</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {filteredSummaries.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-slate-500">
+                              No user share activity recorded yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredSummaries.map((u) => (
+                            <tr key={u.userId} className="hover:bg-slate-800/30 transition-colors">
+                              <td className="py-3 px-4">
+                                <div className="font-bold text-white">{u.fullName || 'User'}</div>
+                                <div className="text-[11px] font-mono text-slate-400">{u.mobile}</div>
+                              </td>
+                              <td className="py-3 px-4 font-mono text-cyan-300 font-semibold">
+                                {u.referralCode}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-slate-200 font-bold">
+                                {u.totalShares}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-emerald-400 font-bold">
+                                {u.verifiedShares}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-rose-400">
+                                {u.rejectedShares}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-emerald-300 font-black">
+                                ₹{u.totalRewardInr}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-[11px] text-slate-400">
+                                {formatTxDateTime(u.lastShareAt)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Recent Share Verification Events Log */}
+                <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+                  <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-black text-white">Recent Share Verification Log</h3>
+                      <p className="text-[11px] text-slate-400">
+                        Audit trail of verified shares and anti-fraud blocked attempts.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(['all', 'verified', 'rejected'] as const).map((statusOpt) => (
+                        <button
+                          key={statusOpt}
+                          type="button"
+                          onClick={() => setShareLogFilter(statusOpt)}
+                          className={`px-3 py-1.5 rounded-xl text-[11px] font-bold capitalize cursor-pointer transition-colors ${
+                            shareLogFilter === statusOpt
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-slate-800 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {statusOpt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-950/70 text-slate-400 uppercase text-[10px] tracking-wider border-b border-slate-800">
+                          <th className="py-3 px-4">Time (IST)</th>
+                          <th className="py-3 px-4">Sharer</th>
+                          <th className="py-3 px-4">Channel</th>
+                          <th className="py-3 px-4">Visitor</th>
+                          <th className="py-3 px-4">Status</th>
+                          <th className="py-3 px-4">Verification Details</th>
+                          <th className="py-3 px-4 text-right">Reward</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {events.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-slate-500">
+                              No share verification events match the current filter.
+                            </td>
+                          </tr>
+                        ) : (
+                          events.slice(0, 100).map((ev) => {
+                            const isVerified = ev.status === 'verified';
+                            return (
+                              <tr key={ev.id} className="hover:bg-slate-800/30 transition-colors">
+                                <td className="py-3 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                                  {formatTxDateTime(ev.verifiedAt || ev.createdAt)}
+                                </td>
+                                <td className="py-3 px-4">
+                                  <div className="font-bold text-white">{ev.sharerName || 'User'}</div>
+                                  <div className="text-[11px] font-mono text-slate-400">
+                                    {ev.sharerMobile} · {ev.shareCode}
+                                  </div>
+                                </td>
+                                <td className="py-3 px-4 capitalize text-slate-300">
+                                  {ev.channel.replace('_', ' ')}
+                                </td>
+                                <td className="py-3 px-4 font-mono text-slate-300">
+                                  {ev.visitorLabel}
+                                </td>
+                                <td className="py-3 px-4">
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-bold uppercase ${
+                                      isVerified
+                                        ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                                        : 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+                                    }`}
+                                  >
+                                    {isVerified ? 'Verified' : 'Rejected'}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-slate-300 max-w-xs truncate">
+                                  {ev.verificationReason}
+                                </td>
+                                <td
+                                  className={`py-3 px-4 text-right font-mono font-black ${
+                                    isVerified ? 'text-emerald-400' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {isVerified ? `+₹${Math.round((ev.rewardPaise || 0) / 100)}` : '₹0'}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* =================================================================
               TAB 10: ADMIN MANAGEMENT & STAFF RBAC

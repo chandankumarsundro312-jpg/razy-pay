@@ -39,7 +39,8 @@ import {
   History,
   Flame,
   Pencil,
-  Zap
+  Zap,
+  KeyRound
 } from 'lucide-react';
 import {
   UserProfile,
@@ -53,12 +54,15 @@ import {
   TaskProgressStatus,
   DailyLoginStatus,
   UnifiedOrderRecord,
-  RegisteredSettlementWallet
+  RegisteredSettlementWallet,
+  ShareEarnSummary
 } from '../../types/rushpay';
 import { rushApi } from '../../utils/rushApi';
 import { api } from '../../utils/api';
 import { HomeFeatureGrid } from './HomeFeatureGrid';
+import { HomePromoBanners } from './HomePromoBanners';
 import { HomeUserGuide } from './HomeUserGuide';
+import { HomeShareEarnCard } from './HomeShareEarnCard';
 import { UpiWithdrawalSection } from './UpiWithdrawalSection';
 import {
   syncOrderToFirestore,
@@ -75,6 +79,7 @@ interface RushDashboardProps {
   orderRewards?: OrderRewardsStatus;
   taskProgress?: TaskProgressStatus;
   dailyLogin?: DailyLoginStatus;
+  shareEarn?: ShareEarnSummary;
   unifiedOrders?: UnifiedOrderRecord[];
   teamStats?: {
     totalInvites: number;
@@ -163,6 +168,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   orderRewards,
   taskProgress,
   dailyLogin,
+  shareEarn,
   unifiedOrders = [],
   teamStats,
   rates,
@@ -188,6 +194,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   const [isConfirmingUtr, setIsConfirmingUtr] = useState(false);
   const [isCheckingGateway, setIsCheckingGateway] = useState(false);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [dailyLoginOpenTrigger, setDailyLoginOpenTrigger] = useState<number>(0);
 
   // Editable Profile Username state (auto-persisted to backend server & Cloud Firestore)
   const [displayedFullName, setDisplayedFullName] = useState<string>(profile.fullName || '');
@@ -528,7 +535,97 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
 
   // Profile / Mine state
   const [showMobile, setShowMobile] = useState<boolean>(true);
-  const [activeProfileModal, setActiveProfileModal] = useState<'newbie' | 'faq' | 'service' | 'transactions' | 'changePassword' | null>(null);
+  const [activeProfileModal, setActiveProfileModal] = useState<'newbie' | 'faq' | 'service' | 'transactions' | 'changePassword' | 'transactionPassword' | null>(null);
+
+  // Self-Service Transaction Password (6-Digit Numeric) State (Mine Tab)
+  const [hasTransactionPin, setHasTransactionPin] = useState<boolean>(Boolean(profile.hasPin));
+  const [oldTxPinInput, setOldTxPinInput] = useState('');
+  const [txPinInput, setTxPinInput] = useState('');
+  const [confirmTxPinInput, setConfirmTxPinInput] = useState('');
+  const [showOldTxPin, setShowOldTxPin] = useState(false);
+  const [showTxPin, setShowTxPin] = useState(false);
+  const [showConfirmTxPin, setShowConfirmTxPin] = useState(false);
+  const [isSavingTxPin, setIsSavingTxPin] = useState(false);
+  const [txPinError, setTxPinError] = useState<string | null>(null);
+  const [txPinSuccess, setTxPinSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    setHasTransactionPin(Boolean(profile.hasPin));
+  }, [profile.hasPin]);
+
+  const handleOpenTransactionPasswordModal = () => {
+    setOldTxPinInput('');
+    setTxPinInput('');
+    setConfirmTxPinInput('');
+    setShowOldTxPin(false);
+    setShowTxPin(false);
+    setShowConfirmTxPin(false);
+    setTxPinError(null);
+    setTxPinSuccess(null);
+    setActiveProfileModal('transactionPassword');
+  };
+
+  const handleSaveTransactionPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTxPinError(null);
+    setTxPinSuccess(null);
+
+    const cleanedOldPin = oldTxPinInput.replace(/\D/g, '');
+    const cleanedPin = txPinInput.replace(/\D/g, '');
+    const cleanedConfirm = confirmTxPinInput.replace(/\D/g, '');
+
+    if (hasTransactionPin) {
+      if (!/^\d{6}$/.test(cleanedOldPin)) {
+        setTxPinError('Please enter your 6-digit Old Transaction Password.');
+        return;
+      }
+    }
+
+    if (!/^\d{6}$/.test(cleanedPin)) {
+      setTxPinError('Transaction Password must be exactly 6 numeric digits.');
+      return;
+    }
+
+    if (cleanedPin !== cleanedConfirm) {
+      setTxPinError('New Transaction Password and Confirm Password do not match.');
+      return;
+    }
+
+    if (hasTransactionPin && cleanedOldPin === cleanedPin) {
+      setTxPinError('New Transaction Password must be different from Old Transaction Password.');
+      return;
+    }
+
+    setIsSavingTxPin(true);
+    try {
+      const wasAlreadySet = hasTransactionPin;
+      const res = await rushApi.setPin(
+        cleanedPin,
+        wasAlreadySet ? cleanedOldPin : undefined
+      );
+      setHasTransactionPin(true);
+      syncUserToFirestore({ profile: { ...profile, hasPin: true }, wallet }).catch(() => {});
+      setTxPinSuccess(
+        res?.message ||
+          (wasAlreadySet
+            ? 'Transaction Password updated successfully!'
+            : '6-digit Transaction Password set successfully!')
+      );
+      setOldTxPinInput('');
+      setTxPinInput('');
+      setConfirmTxPinInput('');
+      setActionSuccess(
+        wasAlreadySet
+          ? 'Transaction Password updated securely.'
+          : '6-digit Transaction Password set securely.'
+      );
+      onRefreshData();
+    } catch (err: any) {
+      setTxPinError(err?.message || 'Failed to save Transaction Password.');
+    } finally {
+      setIsSavingTxPin(false);
+    }
+  };
 
   // Self-Service Change Password State (Mine Tab)
   const [currentPwdInput, setCurrentPwdInput] = useState('');
@@ -602,12 +699,9 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   const [copiedRef, setCopiedRef] = useState(false);
   const [copiedRefLink, setCopiedRefLink] = useState(false);
 
-  // Generate real clickable referral link matching current environment and clean brand link
-  const liveReferralLink = typeof window !== 'undefined'
-    ? `${window.location.origin}?ref=${profile.referralCode}`
-    : `https://razypay.in/join/${profile.referralCode}`;
-
-  const cleanBrandLink = `https://razypay.in/join/${profile.referralCode}`;
+  // Generate real clickable referral link using official Vercel front-page URL + referral code
+  const REFERRAL_BASE_URL = 'https://razy-pay-liard.vercel.app/';
+  const liveReferralLink = `${REFERRAL_BASE_URL}?ref=${profile.referralCode}`;
 
   const handleCopyRefLink = () => {
     navigator.clipboard.writeText(liveReferralLink);
@@ -1354,21 +1448,31 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
   // Handle Set PIN
   const handleSetPin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!/^\d{6}$/.test(newPin)) {
+      setActionError('Transaction Password must be exactly 6 numeric digits');
+      return;
+    }
     if (newPin !== confirmPin) {
       setActionError('PIN confirmation does not match');
+      return;
+    }
+    if (hasTransactionPin && !/^\d{6}$/.test(oldTxPinInput)) {
+      setActionError('Please enter your 6-digit Old Transaction Password');
       return;
     }
     setIsSettingPin(true);
     setActionError(null);
 
     try {
-      await rushApi.setPin(newPin);
-      setActionSuccess('Transaction PIN updated successfully. Keep this secret.');
+      await rushApi.setPin(newPin, hasTransactionPin ? oldTxPinInput : undefined);
+      setHasTransactionPin(true);
+      setActionSuccess('6-digit Transaction Password saved securely.');
+      setOldTxPinInput('');
       setNewPin('');
       setConfirmPin('');
       onRefreshData();
     } catch (err: any) {
-      setActionError(err.message || 'Failed to set PIN');
+      setActionError(err.message || 'Failed to save Transaction Password');
     } finally {
       setIsSettingPin(false);
     }
@@ -1457,6 +1561,15 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
         {/* Financial Stat Cards & 2x2 Home Feature Grid - Only displayed in HOME tab */}
         {activeTab === 'home' && (
           <div className="space-y-4">
+            {/* 3 Promo Banners after login: 1. Daily Login ₹5, 2. Refer 3%, 3. Earn 9% Commission */}
+            <HomePromoBanners
+              dailyLoginRewardInr={dailyLogin?.dailyRewardInr ?? 5}
+              referralBonusPercent={config.referralDepositBonusPercent ?? 3}
+              onOpenDailyLogin={() => setDailyLoginOpenTrigger((n) => n + 1)}
+              onNavigateToReferrals={() => setActiveTab('referrals')}
+              onNavigateToBuy={() => setActiveTab('buy')}
+            />
+
             <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
               {/* Card 1: Available Balance */}
               <div className="col-span-2 sm:col-span-1 p-5 rounded-3xl bg-gradient-to-br from-blue-900/60 to-slate-900 border border-blue-500/30 shadow-xl space-y-1">
@@ -1499,6 +1612,17 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               onSuccessMessage={(msg) => setActionSuccess(msg)}
               onErrorMessage={(msg) => setActionError(msg)}
               onNavigateToBuy={() => setActiveTab('buy')}
+              onNavigateToInvite={() => setActiveTab('referrals')}
+              referralBonusPercent={config.referralDepositBonusPercent ?? 3}
+              openDailyLoginTrigger={dailyLoginOpenTrigger}
+            />
+
+            <HomeShareEarnCard
+              profile={profile}
+              initialShareEarn={shareEarn}
+              onRefreshData={onRefreshData}
+              onSuccessMessage={(msg) => setActionSuccess(msg)}
+              formatTxDateTime={formatTxDateTime}
             />
 
             <HomeUserGuide
@@ -2355,6 +2479,11 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               wallet={wallet}
               config={config}
               recentWithdrawals={recentWithdrawals}
+              hasTransactionPin={hasTransactionPin}
+              onOpenTransactionPassword={() => {
+                setActiveTab('profile');
+                handleOpenTransactionPasswordModal();
+              }}
               onRefreshData={onRefreshData}
               onSuccessMessage={(msg) => {
                 setActionError(null);
@@ -2820,35 +2949,57 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
         {activeTab === 'security' && (
           <div className="max-w-md mx-auto p-6 sm:p-8 rounded-3xl bg-slate-900/90 border border-slate-800 space-y-6">
             <div>
-              <h3 className="font-black text-xl text-white">Security & Transaction PIN</h3>
-              <p className="text-xs text-slate-400">
-                Configure your 4 to 6-digit transaction PIN required for authorizing withdrawals.
-              </p>
+              <h3 className="font-black text-xl text-white">
+                {hasTransactionPin ? 'Forget / Change Transaction Password' : 'Set Transaction Password'}
+              </h3>
             </div>
 
             <form onSubmit={handleSetPin} className="space-y-4 text-xs">
+              {hasTransactionPin && (
+                <div>
+                  <label className="text-slate-300 font-bold block mb-1">Old Password (6 Digits)</label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    required
+                    minLength={6}
+                    maxLength={6}
+                    value={oldTxPinInput}
+                    onChange={(e) => setOldTxPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Enter 6-digit old password"
+                    className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              )}
+
               <div>
-                <label className="text-slate-300 font-bold block mb-1">New 4-6 Digit Security PIN</label>
+                <label className="text-slate-300 font-bold block mb-1">
+                  {hasTransactionPin ? 'New Password (6 Digits)' : 'Set Password (6 Digits)'}
+                </label>
                 <input
                   type="password"
+                  inputMode="numeric"
                   required
+                  minLength={6}
                   maxLength={6}
                   value={newPin}
-                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
-                  placeholder="Enter numeric PIN"
+                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="Enter 6-digit numeric password"
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
                 />
               </div>
 
               <div>
-                <label className="text-slate-300 font-bold block mb-1">Confirm Security PIN</label>
+                <label className="text-slate-300 font-bold block mb-1">Confirm Password (6 Digits)</label>
                 <input
                   type="password"
+                  inputMode="numeric"
                   required
+                  minLength={6}
                   maxLength={6}
                   value={confirmPin}
-                  onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
-                  placeholder="Repeat numeric PIN"
+                  onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="Re-enter 6-digit password"
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
                 />
               </div>
@@ -2858,7 +3009,11 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 disabled={isSettingPin}
                 className="w-full py-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 cursor-pointer"
               >
-                {isSettingPin ? <RefreshCw className="w-4 h-4 animate-spin" /> : <span>Save & Activate PIN</span>}
+                {isSettingPin ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <span>{hasTransactionPin ? 'Update Transaction Password' : 'Set Password'}</span>
+                )}
               </button>
             </form>
           </div>
@@ -3190,24 +3345,24 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               </div>
             </div>
 
-            {/* 2. Current Balance: White Rounded Card (Tapping shows all transactions history) */}
+            {/* 2. Current Balance: Dark Slate Rounded Card (Tapping shows all transactions history) */}
             <div
               onClick={() => setActiveProfileModal('transactions')}
-              className="bg-white rounded-3xl p-5 shadow-xl text-slate-800 flex items-center justify-between cursor-pointer transition-all hover:shadow-2xl hover:border hover:border-blue-200 active:scale-98"
+              className="bg-slate-900/90 border border-slate-800 rounded-3xl p-5 shadow-xl text-white flex items-center justify-between cursor-pointer transition-all hover:border-blue-500/40 hover:bg-slate-900 active:scale-98"
               title="View all transactions history"
             >
               <div>
                 <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block">
                   Current Balance
                 </span>
-                <div className="text-2xl sm:text-3xl font-black text-slate-900 font-mono mt-0.5">
+                <div className="text-2xl sm:text-3xl font-black text-white font-mono mt-0.5">
                   ₹{availableInr}
                 </div>
               </div>
 
               <div className="flex items-center gap-2">
-                <span className="text-[11px] font-bold text-blue-600 hidden sm:inline">Transaction History</span>
-                <div className="w-10 h-10 rounded-2xl bg-slate-100 hover:bg-blue-50 text-slate-600 hover:text-blue-600 flex items-center justify-center transition-colors">
+                <span className="text-[11px] font-bold text-blue-400 hidden sm:inline">Transaction History</span>
+                <div className="w-10 h-10 rounded-2xl bg-slate-800/80 hover:bg-blue-500/15 text-slate-300 hover:text-blue-400 flex items-center justify-center transition-colors">
                   <ChevronRight className="w-5 h-5" />
                 </div>
               </div>
@@ -3226,7 +3381,7 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveTab('referrals')}
-                  className="px-3.5 py-2 rounded-xl bg-white text-blue-700 font-bold text-xs shadow-md hover:bg-blue-50 transition-all shrink-0 cursor-pointer active:scale-95"
+                  className="px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 backdrop-blur-md text-white font-bold text-xs shadow-md transition-all shrink-0 cursor-pointer active:scale-95"
                 >
                   View Details &gt;
                 </button>
@@ -3258,8 +3413,8 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               </div>
             </div>
 
-            {/* 4. Profile Menu: White Rounded Card */}
-            <div className="bg-white rounded-3xl p-2 shadow-xl divide-y divide-slate-100 text-slate-800">
+            {/* 4. Profile Menu: Dark Slate Rounded Card */}
+            <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-2 shadow-xl divide-y divide-slate-800/80 text-slate-100">
               {/* Newbie Rewards hidden per user request */}
 
               {/* Common problem hidden per user request */}
@@ -3268,30 +3423,54 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setActiveProfileModal('service')}
-                className="w-full p-4 flex items-center justify-between hover:bg-slate-50 rounded-2xl transition-colors cursor-pointer text-left"
+                className="w-full p-4 flex items-center justify-between hover:bg-slate-800/60 rounded-2xl transition-colors cursor-pointer text-left"
               >
                 <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/25 text-emerald-400 flex items-center justify-center">
                     <Headphones className="w-5 h-5" />
                   </div>
-                  <span className="font-bold text-sm text-slate-800">Customer Support</span>
+                  <span className="font-bold text-sm text-slate-100">Customer Support</span>
                 </div>
-                <ChevronRight className="w-4 h-4 text-slate-400" />
+                <ChevronRight className="w-4 h-4 text-slate-500" />
               </button>
 
               {/* Change Password */}
               <button
                 type="button"
                 onClick={handleOpenChangePasswordModal}
-                className="w-full p-4 flex items-center justify-between hover:bg-slate-50 rounded-2xl transition-colors cursor-pointer text-left"
+                className="w-full p-4 flex items-center justify-between hover:bg-slate-800/60 rounded-2xl transition-colors cursor-pointer text-left"
               >
                 <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                  <div className="w-9 h-9 rounded-xl bg-blue-500/15 border border-blue-500/25 text-blue-400 flex items-center justify-center">
                     <Lock className="w-5 h-5" />
                   </div>
-                  <span className="font-bold text-sm text-slate-800">Change Password</span>
+                  <span className="font-bold text-sm text-slate-100">Change Password</span>
                 </div>
-                <ChevronRight className="w-4 h-4 text-slate-400" />
+                <ChevronRight className="w-4 h-4 text-slate-500" />
+              </button>
+
+              {/* Transaction Password */}
+              <button
+                type="button"
+                onClick={handleOpenTransactionPasswordModal}
+                className="w-full p-4 flex items-center justify-between hover:bg-slate-800/60 rounded-2xl transition-colors cursor-pointer text-left"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/25 text-amber-400 flex items-center justify-center">
+                    <KeyRound className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <span className="font-bold text-sm text-slate-100 block leading-tight">
+                      Transaction Password
+                    </span>
+                    {!hasTransactionPin && (
+                      <span className="text-[11px] font-semibold text-amber-400">
+                        Set 6-digit password
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-500" />
               </button>
 
               {/* Account security hidden per user request */}
@@ -3451,6 +3630,192 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                         <>
                           <ShieldCheck className="w-4 h-4" />
                           <span>Update Password</span>
+                        </>
+                      )}
+                    </button>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Profile Modal: Transaction Password (Full Screen) */}
+            {activeProfileModal === 'transactionPassword' && (
+              <div className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col animate-in fade-in duration-200">
+                <div className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-4 sm:px-6 py-4 flex items-center justify-between shadow-lg">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center shadow-md shadow-amber-500/10">
+                      <KeyRound className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-black text-base sm:text-lg text-white tracking-tight">
+                        {hasTransactionPin ? 'Forget / Change Transaction Password' : 'Set Transaction Password'}
+                      </h3>
+                      {!hasTransactionPin && (
+                        <p className="text-[11px] text-slate-400 font-medium">
+                          Set your 6-digit numeric transaction password
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveProfileModal(null)}
+                    className="p-2.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-2xl transition-all cursor-pointer border border-slate-800"
+                    title="Close"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 max-w-md mx-auto w-full">
+                  <form
+                    onSubmit={handleSaveTransactionPasswordSubmit}
+                    className="p-5 sm:p-6 rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl space-y-4"
+                  >
+                    <div className="flex items-center justify-between text-xs pb-3 border-b border-slate-800">
+                      <span className="font-bold text-slate-400">Current Status</span>
+                      <span
+                        className={`font-bold ${
+                          hasTransactionPin ? 'text-emerald-400' : 'text-amber-400'
+                        }`}
+                      >
+                        {hasTransactionPin ? 'Set (6-Digit)' : 'Not Set Yet'}
+                      </span>
+                    </div>
+
+                    {txPinError && (
+                      <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs flex items-start gap-2.5">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+                        <span className="font-medium leading-relaxed">{txPinError}</span>
+                      </div>
+                    )}
+
+                    {txPinSuccess && (
+                      <div className="p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-xs flex items-start gap-2.5">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
+                        <span className="font-medium leading-relaxed">{txPinSuccess}</span>
+                      </div>
+                    )}
+
+                    {/* Old Transaction Password (Shown ONLY after first-time password is already set) */}
+                    {hasTransactionPin && (
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-slate-300 block">
+                          Old Password (6 Digits)
+                        </label>
+                        <div className="relative flex items-center">
+                          <input
+                            type={showOldTxPin ? 'text' : 'password'}
+                            inputMode="numeric"
+                            pattern="[0-9]{6}"
+                            required
+                            minLength={6}
+                            maxLength={6}
+                            value={oldTxPinInput}
+                            onChange={(e) =>
+                              setOldTxPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))
+                            }
+                            placeholder="Enter 6-digit old password"
+                            className="w-full pl-4 pr-11 py-3.5 rounded-2xl bg-slate-950 border border-slate-700 text-white font-mono tracking-[0.25em] text-sm placeholder:font-sans placeholder:tracking-normal placeholder:text-slate-500 focus:outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowOldTxPin(!showOldTxPin)}
+                            className="absolute right-3.5 p-1 text-slate-400 hover:text-white cursor-pointer"
+                          >
+                            {showOldTxPin ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Set / New 6-Digit Transaction Password */}
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 block">
+                        {hasTransactionPin ? 'New Password (6 Digits)' : 'Set Password (6 Digits)'}
+                      </label>
+                      <div className="relative flex items-center">
+                        <input
+                          type={showTxPin ? 'text' : 'password'}
+                          inputMode="numeric"
+                          pattern="[0-9]{6}"
+                          required
+                          minLength={6}
+                          maxLength={6}
+                          value={txPinInput}
+                          onChange={(e) => setTxPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          placeholder={
+                            hasTransactionPin
+                              ? 'Enter 6-digit new password'
+                              : 'Enter 6-digit numeric password'
+                          }
+                          className="w-full pl-4 pr-11 py-3.5 rounded-2xl bg-slate-950 border border-slate-700 text-white font-mono tracking-[0.25em] text-sm placeholder:font-sans placeholder:tracking-normal placeholder:text-slate-500 focus:outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowTxPin(!showTxPin)}
+                          className="absolute right-3.5 p-1 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {showTxPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Confirm 6-Digit Transaction Password */}
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 block">
+                        {hasTransactionPin ? 'Confirm New Password (6 Digits)' : 'Confirm Password (6 Digits)'}
+                      </label>
+                      <div className="relative flex items-center">
+                        <input
+                          type={showConfirmTxPin ? 'text' : 'password'}
+                          inputMode="numeric"
+                          pattern="[0-9]{6}"
+                          required
+                          minLength={6}
+                          maxLength={6}
+                          value={confirmTxPinInput}
+                          onChange={(e) => setConfirmTxPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          placeholder="Re-enter 6-digit password"
+                          className={`w-full pl-4 pr-11 py-3.5 rounded-2xl bg-slate-950 border text-white font-mono tracking-[0.25em] text-sm placeholder:font-sans placeholder:tracking-normal placeholder:text-slate-500 focus:outline-none focus:ring-2 ${
+                            confirmTxPinInput && confirmTxPinInput !== txPinInput
+                              ? 'border-rose-500/70 focus:border-rose-400 focus:ring-rose-500/20'
+                              : 'border-slate-700 focus:border-amber-500 focus:ring-amber-500/20'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowConfirmTxPin(!showConfirmTxPin)}
+                          className="absolute right-3.5 p-1 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {showConfirmTxPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      {confirmTxPinInput && confirmTxPinInput !== txPinInput && (
+                        <p className="text-[11px] text-rose-400 font-medium pl-1">
+                          Passwords do not match
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isSavingTxPin}
+                      className="w-full py-4 rounded-2xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-black text-xs uppercase tracking-wider shadow-xl shadow-amber-500/25 transition-all cursor-pointer active:scale-[0.98] flex items-center justify-center gap-2"
+                    >
+                      {isSavingTxPin ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>Saving...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck className="w-4 h-4" />
+                          <span>{hasTransactionPin ? 'Update Transaction Password' : 'Set Password'}</span>
                         </>
                       )}
                     </button>
@@ -3756,7 +4121,6 @@ export const RushDashboard: React.FC<RushDashboardProps> = ({
                       </div>
                       <div className="text-left">
                         <span className="block font-black text-sm sm:text-base text-white">24/7 Telegram Support</span>
-                        <span className="text-[11px] sm:text-xs text-blue-100 font-normal">Live Agent Chat</span>
                       </div>
                     </div>
                     <ChevronRight className="w-5 h-5 text-white/80 group-hover:translate-x-1 transition-transform shrink-0" />

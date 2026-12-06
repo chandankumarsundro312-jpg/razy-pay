@@ -6,6 +6,9 @@ import {
   Clock,
   Copy,
   Edit3,
+  Eye,
+  EyeOff,
+  KeyRound,
   Loader2,
   Phone,
   ShieldCheck,
@@ -89,6 +92,8 @@ interface UpiWithdrawalSectionProps {
   wallet: WalletBalances;
   config: RushPayPlatformConfig;
   recentWithdrawals: SellWithdrawRequest[];
+  hasTransactionPin?: boolean;
+  onOpenTransactionPassword?: () => void;
   onRefreshData: () => void;
   onSuccessMessage: (msg: string) => void;
   onErrorMessage: (msg: string) => void;
@@ -187,14 +192,16 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
   wallet,
   config,
   recentWithdrawals,
+  hasTransactionPin,
+  onOpenTransactionPassword,
   onRefreshData,
   onSuccessMessage,
   onErrorMessage,
   formatTxDateTime
 }) => {
+  const isPinConfigured = Boolean(hasTransactionPin ?? profile.hasPin);
   const storageKey = `razypay_saved_upi_v2_${profile.id}`;
   const minWithdrawInr = 200;
-  const maxWithdrawInr = Math.max(minWithdrawInr, Number(config.maxWithdrawInr || 200000));
   const availableInr = wallet.availablePaise / 100;
 
   const loadInitialSavedUpi = (): SavedUpiDetails | null => {
@@ -265,6 +272,8 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
   const [withdrawAmount, setWithdrawAmount] = useState<string>('');
   const [isEditingUpi, setIsEditingUpi] = useState<boolean>(() => !loadInitialSavedUpi());
   const [isSavingUpi, setIsSavingUpi] = useState<boolean>(false);
+  const [transactionPassword, setTransactionPassword] = useState<string>('');
+  const [showTxPassword, setShowTxPassword] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
 
@@ -357,6 +366,21 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
       return;
     }
 
+    if (!isPinConfigured) {
+      const msg = 'Please set your 6-digit Transaction Password in Mine first.';
+      setFormError(msg);
+      onErrorMessage(msg);
+      return;
+    }
+
+    const cleanedTxPin = transactionPassword.replace(/\D/g, '').trim();
+    if (!/^\d{6}$/.test(cleanedTxPin)) {
+      const msg = 'Please enter your 6-digit Transaction Password to save UPI details.';
+      setFormError(msg);
+      onErrorMessage(msg);
+      return;
+    }
+
     setIsSavingUpi(true);
     try {
       const nextSaved: SavedUpiDetails = {
@@ -367,12 +391,6 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
         upiId: cleanUpi,
         savedAt: new Date().toISOString()
       };
-
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(nextSaved));
-      } catch {
-        // ignore storage quota errors
-      }
 
       const walletEntry: RegisteredSettlementWallet = {
         id: `wal_upi_primary_${profile.id.slice(-6)}`,
@@ -386,26 +404,31 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
         createdAt: nextSaved.savedAt
       };
 
-      await rushApi
-        .saveWalletSettings({
-          upiId: cleanUpi,
-          upiHolderName: profile.fullName || 'RAZY PAY User',
-          savedWallets: [walletEntry]
-        })
-        .catch(() => {
-          // Non-fatal: already persisted locally
-        });
+      await rushApi.saveWalletSettings({
+        upiId: cleanUpi,
+        upiHolderName: profile.fullName || 'RAZY PAY User',
+        savedWallets: [walletEntry],
+        transactionPin: cleanedTxPin
+      });
+
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(nextSaved));
+      } catch {
+        // ignore storage quota errors
+      }
 
       setSavedUpi(nextSaved);
       setUpiId(cleanUpi);
       setMobileNumber(cleanMobile);
+      setTransactionPassword('');
+      setShowTxPassword(false);
       setIsEditingUpi(false);
       const msg = `${selectedApp.name} UPI details (${cleanUpi}) saved successfully!`;
       setFormSuccess(msg);
       onSuccessMessage(msg);
       onRefreshData();
     } catch (err: any) {
-      const msg = err?.message || 'Failed to save UPI details. Please try again.';
+      const msg = err?.message || 'Failed to save UPI details. Please verify your Transaction Password.';
       setFormError(msg);
       onErrorMessage(msg);
     } finally {
@@ -605,6 +628,8 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
                   setSelectedAppId(savedUpi.appId);
                   setMobileNumber(savedUpi.mobileNumber);
                   setUpiId(savedUpi.upiId);
+                  setTransactionPassword('');
+                  setShowTxPassword(false);
                   setIsEditingUpi(true);
                   setFormError(null);
                   setFormSuccess(null);
@@ -646,9 +671,6 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
                   <Phone className="w-3.5 h-3.5 text-slate-400" />
                   <span>Mobile Number</span>
                 </label>
-                <span className="text-[11px] font-medium text-slate-400">
-                  10-digit Indian mobile
-                </span>
               </div>
               <div className="relative flex items-center">
                 <span className="absolute left-3.5 px-2 py-1 rounded-lg bg-slate-900 text-slate-300 font-mono font-bold text-xs border border-slate-700 pointer-events-none">
@@ -677,9 +699,6 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
                   <Smartphone className="w-3.5 h-3.5 text-slate-400" />
                   <span>UPI ID</span>
                 </label>
-                <span className="text-[11px] font-mono font-semibold text-emerald-400">
-                  Handle: {selectedApp.handle}
-                </span>
               </div>
               <div className="relative flex items-center">
                 <input
@@ -718,11 +737,68 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
               )}
             </div>
 
+            {/* 6-Digit Transaction Password Verification */}
+            {isPinConfigured ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Transaction Password</span>
+                  </label>
+                </div>
+                <div className="relative flex items-center">
+                  <input
+                    type={showTxPassword ? 'text' : 'password'}
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    maxLength={6}
+                    required
+                    autoComplete="off"
+                    value={transactionPassword}
+                    onChange={(e) => {
+                      const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+                      setTransactionPassword(digits);
+                      setFormError(null);
+                    }}
+                    placeholder="Enter 6-digit Transaction Password"
+                    className="w-full pl-4 pr-11 py-3 rounded-2xl bg-slate-950 border border-slate-700/90 text-white font-mono font-semibold text-sm tracking-widest placeholder:tracking-normal placeholder:font-sans placeholder:text-slate-500 focus:outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20 transition-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTxPassword((prev) => !prev)}
+                    aria-label={showTxPassword ? 'Hide transaction password' : 'Show transaction password'}
+                    className="absolute right-3 p-1 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+                  >
+                    {showTxPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2.5">
+                <div className="flex items-start gap-2.5">
+                  <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-200 leading-relaxed">
+                    <span className="font-bold text-amber-300 block">Transaction Password Required</span>
+                    Set your 6-digit Transaction Password in Mine before saving or changing UPI details.
+                  </div>
+                </div>
+                {onOpenTransactionPassword && (
+                  <button
+                    type="button"
+                    onClick={onOpenTransactionPassword}
+                    className="w-full py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs tracking-wide transition-all cursor-pointer active:scale-[0.98]"
+                  >
+                    Set Transaction Password
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Save UPI Details Button */}
             <div className="flex items-center gap-2.5 pt-1">
               <button
                 type="submit"
-                disabled={isSavingUpi}
+                disabled={isSavingUpi || !isPinConfigured}
                 className="flex-1 py-3.5 px-4 rounded-2xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-black text-xs sm:text-sm tracking-wide shadow-lg shadow-blue-600/25 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-[0.98]"
               >
                 {isSavingUpi ? (
@@ -745,6 +821,8 @@ export const UpiWithdrawalSection: React.FC<UpiWithdrawalSectionProps> = ({
                     setSelectedAppId(savedUpi.appId);
                     setMobileNumber(savedUpi.mobileNumber);
                     setUpiId(savedUpi.upiId);
+                    setTransactionPassword('');
+                    setShowTxPassword(false);
                     setIsEditingUpi(false);
                     setFormError(null);
                   }}

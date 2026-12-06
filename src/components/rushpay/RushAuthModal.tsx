@@ -499,7 +499,7 @@ export const RushAuthModal: React.FC<RushAuthModalProps> = ({
                         className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-400 hover:text-blue-300 transition-colors"
                       >
                         <MessageCircle className="w-3.5 h-3.5" />
-                        <span>Forgot Password? Live Agent Chat</span>
+                        <span>Forgot Password?</span>
                       </a>
                     </div>
                   )}

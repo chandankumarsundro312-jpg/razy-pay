@@ -30,6 +30,7 @@ export interface UserProfile {
   referralCode: string;
   referredBy?: string;
   hasPin: boolean;
+  pinUpdatedAt?: string;
   failedPinAttempts: number;
   pinLockedUntil?: string;
   upiId?: string;
@@ -156,6 +157,7 @@ export type LedgerEntryType =
   | 'TASK_REWARD'
   | 'ORDER_MILESTONE_REWARD'
   | 'DAILY_LOGIN_REWARD'
+  | 'SHARE_EARN_REWARD'
   | 'FEE_DEBIT'
   | 'ADMIN_ADJUSTMENT';
 
@@ -413,4 +415,67 @@ export interface DailyLoginStatus {
   currentStreak: number;
   days: DailyLoginDayItem[];
 }
+
+export type ShareEventStatus = 'verified' | 'rejected';
+
+export interface ShareEventRecord {
+  id: string;
+  sharerUserId: string;
+  sharerMobile: string;
+  sharerName: string;
+  shareCode: string;
+  channel: 'whatsapp' | 'copy_link' | 'direct_link' | 'signup_referral';
+  status: ShareEventStatus;
+  rewardPaise: number; // 100 paise (₹1) ONLY when verified, 0 otherwise
+  visitorHash: string;
+  visitorIpHash?: string;
+  visitorLabel: string;
+  verificationReason: string;
+  createdAt: string;
+  verifiedAt?: string;
+}
+
+export interface ShareEarnMilestone {
+  target: number;
+  rewardInr: number;
+  reached: boolean;
+}
+
+export interface ShareEarnSummary {
+  shareCode: string;
+  rewardPerShareInr: number;
+  totalShares: number;
+  totalVerifiedShares: number;
+  totalRejectedShares: number;
+  totalEarnedPaise: number;
+  totalEarnedInr: number;
+  dailyVerifiedCount: number;
+  dailyLimit: number;
+  milestones: ShareEarnMilestone[];
+  history: ShareEventRecord[];
+}
+
+export interface AdminShareUserSummary {
+  userId: string;
+  fullName: string;
+  mobile: string;
+  referralCode: string;
+  totalShares: number;
+  verifiedShares: number;
+  rejectedShares: number;
+  totalRewardPaise: number;
+  totalRewardInr: number;
+  lastShareAt?: string;
+}
+
+export interface AdminShareEarnOverview {
+  totalSharesAllUsers: number;
+  totalVerifiedSharesAllUsers: number;
+  totalRejectedSharesAllUsers: number;
+  totalRewardsDistributedPaise: number;
+  totalRewardsDistributedInr: number;
+  userSummaries: AdminShareUserSummary[];
+  recentEvents: ShareEventRecord[];
+}
+
 

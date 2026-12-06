@@ -48,6 +48,7 @@ import {
 import { saveUserToSupabase, isSupabaseConfigured } from './lib/supabase';
 import { RushLanding } from './components/rushpay/RushLanding';
 import { RushDashboard } from './components/rushpay/RushDashboard';
+import { getOrCreateVisitorDeviceId } from './components/rushpay/HomeShareEarnCard';
 import { RushAuthModal } from './components/rushpay/RushAuthModal';
 import { RazyPayAdminDashboard } from './components/rushpay/RazyPayAdminDashboard';
 import { LiveSupportChatWidget } from './components/rushpay/LiveSupportChatWidget';
@@ -64,7 +65,8 @@ import {
   OrderRewardsStatus,
   TaskProgressStatus,
   DailyLoginStatus,
-  UnifiedOrderRecord
+  UnifiedOrderRecord,
+  ShareEarnSummary
 } from './types/rushpay';
 import {
   Smartphone,
@@ -141,6 +143,7 @@ export function App() {
     orderRewards?: OrderRewardsStatus;
     taskProgress?: TaskProgressStatus;
     dailyLogin?: DailyLoginStatus;
+    shareEarn?: ShareEarnSummary;
     unifiedOrders?: UnifiedOrderRecord[];
     teamStats?: {
       totalInvites: number;
@@ -373,7 +376,7 @@ export function App() {
     window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('online', handleAppResume);
 
-    // Detect referral code from link (supports ?ref=, ?invite=, ?join=, ?code=, ?r= or /join/CODE)
+    // Detect referral code from link (supports ?ref=, ?invite=, ?join=, ?code=, ?r=, /join/CODE, /ref/CODE, /CODE, or #ref=CODE)
     try {
       const url = new URL(window.location.href);
       let refCode =
@@ -381,16 +384,81 @@ export function App() {
         url.searchParams.get('invite') ||
         url.searchParams.get('join') ||
         url.searchParams.get('code') ||
-        url.searchParams.get('r');
-      if (!refCode && url.pathname.includes('/join/')) {
-        const parts = url.pathname.split('/join/');
+        url.searchParams.get('r') ||
+        '';
+      if (!refCode && (url.pathname.includes('/join/') || url.pathname.includes('/ref/'))) {
+        const parts = url.pathname.split(/\/(?:join|ref)\//i);
         if (parts[1]) refCode = parts[1].split('/')[0].replace(/[^a-zA-Z0-9_-]/g, '');
       }
+      if (!refCode) {
+        const segments = url.pathname.split('/').filter(Boolean);
+        if (segments.length === 1) {
+          const candidate = segments[0];
+          const reserved = new Set([
+            'api',
+            'welcome',
+            'admin',
+            'login',
+            'register',
+            'assets',
+            'public',
+            'index.html',
+            'favicon.ico'
+          ]);
+          if (
+            !reserved.has(candidate.toLowerCase()) &&
+            /^[A-Za-z0-9_-]{4,20}$/.test(candidate)
+          ) {
+            refCode = candidate;
+          }
+        }
+      }
+      if (!refCode && url.hash) {
+        const hashMatch = url.hash.match(/(?:ref|invite|code|r)=([A-Za-z0-9_-]{4,32})/i);
+        if (hashMatch?.[1]) {
+          refCode = hashMatch[1];
+        }
+      }
 
+      let shareVerifyTimer: number | null = null;
       if (refCode) {
         const cleanedRef = refCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
         if (cleanedRef) {
           localStorage.setItem('rush_pending_ref', cleanedRef);
+
+          // Genuine visitor verification for Share & Earn (never credits on click, only after real browser dwell)
+          const srcParam = (url.searchParams.get('src') || '').toLowerCase();
+          const channel: 'whatsapp' | 'copy_link' | 'direct_link' =
+            srcParam === 'wa' || srcParam === 'whatsapp'
+              ? 'whatsapp'
+              : srcParam === 'share' || srcParam === 'copy'
+              ? 'copy_link'
+              : 'direct_link';
+
+          const sessionVerifyKey = `razypay_share_verified_${cleanedRef}`;
+          const alreadyAttemptedInSession = sessionStorage.getItem(sessionVerifyKey);
+          if (!alreadyAttemptedInSession) {
+            const visitStartMs = Date.now();
+            shareVerifyTimer = window.setTimeout(() => {
+              if (document.visibilityState !== 'visible') return;
+              const dwellMs = Date.now() - visitStartMs;
+              const isBotSuspected = Boolean(
+                (navigator as any).webdriver ||
+                  !navigator.languages ||
+                  navigator.languages.length === 0
+              );
+              sessionStorage.setItem(sessionVerifyKey, '1');
+              rushApi
+                .verifyShareVisit({
+                  shareCode: cleanedRef,
+                  channel,
+                  visitorDeviceId: getOrCreateVisitorDeviceId(),
+                  dwellMs,
+                  isBotSuspected
+                })
+                .catch(() => {});
+            }, 2200);
+          }
         }
         // If user is not logged in and running inside APK, open dedicated Register page
         if (!rushApi.getToken() && !rushApi.getStoredUser() && isRunningInWebViewOrApp()) {
@@ -398,6 +466,15 @@ export function App() {
           setRushAuthOpen(true);
         }
       }
+
+      return () => {
+        if (shareVerifyTimer !== null) {
+          window.clearTimeout(shareVerifyTimer);
+        }
+        document.removeEventListener('visibilitychange', handleAppResume);
+        window.removeEventListener('pageshow', handlePageShow);
+        window.removeEventListener('online', handleAppResume);
+      };
     } catch {
       // ignore
     }
@@ -1234,6 +1311,7 @@ export function App() {
             orderRewards={rushDashboardData.orderRewards}
             taskProgress={rushDashboardData.taskProgress}
             dailyLogin={rushDashboardData.dailyLogin}
+            shareEarn={rushDashboardData.shareEarn}
             unifiedOrders={rushDashboardData.unifiedOrders || []}
             rates={rushDashboardData.rates}
             config={rushDashboardData.config}

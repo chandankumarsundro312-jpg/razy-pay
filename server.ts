@@ -1531,16 +1531,31 @@ app.post("/api/rush/auth/logout", (req: Request, res: Response) => {
   res.json({ success: true, message: 'Logged out successfully' });
 });
 
-// 5. Set or Reset Transaction PIN
+// 5. Set or Reset Transaction PIN (6-Digit Transaction Password)
 app.post("/api/rush/user/pin", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
-    const { pin } = req.body;
-    financialStore.setTransactionPin(user.profile.id, pin);
-    await financialStore.flushCloudSyncNow(1000).catch(() => {});
-    res.json({ success: true, message: 'Transaction PIN configured securely.' });
+    const { pin, oldPin, currentPin } = req.body || {};
+
+    // Ensure server checks Cloud Firestore if local memory does not yet have a PIN hash
+    if (!user.pinHash || !user.pinSalt) {
+      await financialStore.ensureMobileHydratedFromCloud(user.profile.mobile, true).catch(() => {});
+    }
+
+    const wasAlreadySet = Boolean(user.profile?.hasPin && user.pinHash && user.pinSalt);
+    const saved = financialStore.setTransactionPin(user.profile.id, pin, oldPin ?? currentPin);
+    await financialStore.syncSingleUserToCloudNow(user.profile.id).catch(() => {});
+    await financialStore.flushCloudSyncNow(1500).catch(() => {});
+    res.json({
+      success: true,
+      hasPin: saved.hasPin,
+      pinUpdatedAt: saved.pinUpdatedAt,
+      message: wasAlreadySet
+        ? 'Transaction Password updated successfully.'
+        : '6-digit Transaction Password set securely.'
+    });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to set PIN' });
+    res.status(400).json({ error: err.message || 'Failed to save Transaction Password' });
   }
 });
 
@@ -1605,7 +1620,27 @@ app.post("/api/rush/user/apply-referral", requireRushUser, async (req: Request, 
 app.post("/api/rush/user/wallet-settings", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
-    const { upiId, upiHolderName, bankAccount, savedWallets, deleteWalletId } = req.body;
+    const { upiId, upiHolderName, bankAccount, savedWallets, deleteWalletId, transactionPin, pin } = req.body || {};
+
+    const isSavingUpi = typeof upiId === 'string' && upiId.trim().length > 0;
+    if (isSavingUpi) {
+      if (!user.pinHash || !user.pinSalt) {
+        await financialStore.ensureMobileHydratedFromCloud(user.profile.mobile, true).catch(() => {});
+      }
+      if (!user.pinHash || !user.pinSalt) {
+        return res.status(400).json({
+          error: 'Please set your 6-digit Transaction Password in Mine first.'
+        });
+      }
+      const cleanedPin = String(transactionPin ?? pin ?? '').trim();
+      if (!/^\d{6}$/.test(cleanedPin)) {
+        return res.status(400).json({
+          error: 'Please enter your 6-digit Transaction Password to save UPI details.'
+        });
+      }
+      financialStore.verifyTransactionPin(user.profile.id, cleanedPin);
+    }
+
     const updatedProfile = financialStore.updateUserSettlementWallet(user.profile.id, {
       upiId,
       upiHolderName,
@@ -1613,7 +1648,8 @@ app.post("/api/rush/user/wallet-settings", requireRushUser, async (req: Request,
       savedWallets,
       deleteWalletId
     });
-    await financialStore.flushCloudSyncNow(1000).catch(() => {});
+    await financialStore.syncSingleUserToCloudNow(user.profile.id).catch(() => {});
+    await financialStore.flushCloudSyncNow(1200).catch(() => {});
     res.json({
       success: true,
       message: 'Settlement wallet details permanently stored!',
@@ -2245,8 +2281,163 @@ app.get("/api/download-apk", (_req: Request, res: Response) => {
 });
 
 // ============================================================================
+// SHARE & EARN SERVER-SIDE VERIFICATION & REWARD ROUTES (₹1 PER VERIFIED SHARE)
+// ============================================================================
+const SHARE_FINGERPRINT_PEPPER =
+  process.env.SHARE_HASH_SECRET ||
+  process.env.SESSION_SECRET ||
+  crypto.createHash('sha256').update(process.cwd()).digest('hex');
+
+const shareIpRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function getClientIpRaw(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  if (Array.isArray(xff) && xff.length > 0) {
+    return String(xff[0]).split(',')[0].trim();
+  }
+  return String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+}
+
+function hashShareFingerprint(kind: 'ip' | 'dev', rawValue: string): string {
+  return crypto
+    .createHmac('sha256', SHARE_FINGERPRINT_PEPPER)
+    .update(`${kind}:${String(rawValue || '').trim()}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+async function resolveOptionalVisitorUserId(req: Request): Promise<string | null> {
+  try {
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const cookies = parseCookies(req.headers.cookie);
+    const tok = bearer || cookies[RUSH_SESSION_COOKIE] || cookies['rps_tok_bak'] || null;
+    if (!tok) return null;
+    const u = await financialStore.validateSessionAsync(tok);
+    return u?.profile?.id || null;
+  } catch {
+    return null;
+  }
+}
+
+// 1. Authenticated User: Get Share & Earn Stats + History (registers sharer's own IP/device hash to block self-shares)
+app.get("/api/rush/user/share-earn", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const ipHash = hashShareFingerprint('ip', getClientIpRaw(req));
+    const deviceRaw = typeof req.headers['x-visitor-device'] === 'string' ? req.headers['x-visitor-device'] : '';
+    const deviceHash = deviceRaw.trim().length >= 8 ? hashShareFingerprint('dev', deviceRaw) : undefined;
+    financialStore.recordSharerFingerprint(user.profile.id, ipHash, deviceHash);
+    const shareEarn = financialStore.getUserShareEarnSummary(user.profile.id);
+    res.json({ success: true, shareEarn });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to load Share & Earn stats' });
+  }
+});
+
+// 2. Authenticated User: Register Share Action Fingerprint (NEVER credits money on click — only protects against self-shares)
+app.post("/api/rush/user/share-earn/prepare", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const { visitorDeviceId } = req.body || {};
+    const ipHash = hashShareFingerprint('ip', getClientIpRaw(req));
+    const deviceHash =
+      typeof visitorDeviceId === 'string' && visitorDeviceId.trim().length >= 8
+        ? hashShareFingerprint('dev', visitorDeviceId)
+        : undefined;
+    financialStore.recordSharerFingerprint(user.profile.id, ipHash, deviceHash);
+    res.json({
+      success: true,
+      message: 'Share link ready. ₹1 is credited automatically once a unique visitor opens your link and passes verification.'
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to prepare share link' });
+  }
+});
+
+// 3. Public Visitor Verification Endpoint: Credits ₹1 ONLY after passing strict server-side verification
+app.post("/api/rush/share/verify-visit", async (req: Request, res: Response) => {
+  try {
+    const rawIp = getClientIpRaw(req);
+    const ipHash = hashShareFingerprint('ip', rawIp);
+
+    // Per-IP hourly rate limit to block scripted bot loops
+    const now = Date.now();
+    const bucket = shareIpRateBuckets.get(ipHash);
+    if (bucket && bucket.resetAt > now) {
+      if (bucket.count >= 15) {
+        return res.status(429).json({
+          success: false,
+          verified: false,
+          rewardInr: 0,
+          reason: 'Too many share verification requests from this network.'
+        });
+      }
+      bucket.count += 1;
+    } else {
+      shareIpRateBuckets.set(ipHash, { count: 1, resetAt: now + 3600_000 });
+    }
+
+    const { shareCode, channel, visitorDeviceId, dwellMs, isBotSuspected } = req.body || {};
+    if (typeof shareCode !== 'string' || shareCode.trim().length < 3 || shareCode.trim().length > 32) {
+      return res.status(400).json({ success: false, verified: false, rewardInr: 0, reason: 'Invalid share code' });
+    }
+    if (typeof visitorDeviceId !== 'string' || visitorDeviceId.trim().length < 10 || visitorDeviceId.trim().length > 128) {
+      return res.status(400).json({ success: false, verified: false, rewardInr: 0, reason: 'Missing visitor verification ID' });
+    }
+
+    await financialStore.waitForInitialCloudHydration(2000).catch(() => {});
+
+    const visitorDeviceHash = hashShareFingerprint('dev', visitorDeviceId);
+    const userAgent = String(req.headers['user-agent'] || '');
+    const visitorUserId = await resolveOptionalVisitorUserId(req);
+
+    const result = financialStore.verifyAndRecordShareVisit({
+      shareCode,
+      channel,
+      visitorDeviceHash,
+      visitorIpHash: ipHash,
+      userAgent,
+      visitorUserId,
+      isBotSuspected: Boolean(isBotSuspected),
+      dwellMs: Number(dwellMs || 0)
+    });
+
+    if (result.verified) {
+      await financialStore.flushCloudSyncNow(1200).catch(() => {});
+    }
+
+    res.json({
+      success: true,
+      ...result
+    });
+  } catch (err: any) {
+    res.status(400).json({
+      success: false,
+      verified: false,
+      rewardInr: 0,
+      reason: err?.message || 'Share verification failed'
+    });
+  }
+});
+
+// ============================================================================
 // RAZY PAY COMPREHENSIVE ADMIN OPERATIONS SUITE
 // ============================================================================
+
+// 0. Share & Earn Admin Analytics (User Shares, Verified Shares & Rewards)
+app.get("/api/rush/admin/share-earn", requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    await financialStore.hydrateAllFromCloud(false).catch(() => {});
+    const data = financialStore.getAdminShareEarnOverview();
+    res.json({ success: true, data });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to fetch Share & Earn analytics' });
+  }
+});
 
 // 1. Dashboard Overview with Key Metrics & Charts
 app.get("/api/rush/admin/dashboard", requireAdmin, async (_req: Request, res: Response) => {

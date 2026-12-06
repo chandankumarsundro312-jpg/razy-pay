@@ -588,11 +588,11 @@ export const rushApi = {
     return res.data;
   },
 
-  // PIN
-  async setPin(pin: string) {
+  // PIN (6-Digit Transaction Password)
+  async setPin(pin: string, oldPin?: string) {
     return rushRequest<{ success: boolean; message: string }>('/api/rush/user/pin', {
       method: 'POST',
-      body: JSON.stringify({ pin })
+      body: JSON.stringify(oldPin ? { pin, oldPin } : { pin })
     });
   },
 
@@ -654,6 +654,7 @@ export const rushApi = {
     };
     savedWallets?: RegisteredSettlementWallet[];
     deleteWalletId?: string;
+    transactionPin?: string;
   }): Promise<{ success: boolean; message: string; profile: UserProfile }> {
     return rushRequest('/api/rush/user/wallet-settings', {
       method: 'POST',
@@ -1097,6 +1098,43 @@ export const rushApi = {
 
   async updateRates(adminToken: string, rates: Partial<ExchangeRateConfig>) {
     return this.updateWebsiteSettings(adminToken, { rates });
+  },
+
+  // Share & Earn (₹1 per server-verified share)
+  async getShareEarnStats(visitorDeviceId?: string) {
+    return rushRequest<{ success: boolean; shareEarn: any }>('/api/rush/user/share-earn', {
+      headers: visitorDeviceId ? { 'X-Visitor-Device': visitorDeviceId } : undefined
+    });
+  },
+
+  async prepareShareLink(visitorDeviceId?: string) {
+    return rushRequest<{ success: boolean; message: string }>('/api/rush/user/share-earn/prepare', {
+      method: 'POST',
+      body: JSON.stringify({ visitorDeviceId })
+    });
+  },
+
+  async verifyShareVisit(params: {
+    shareCode: string;
+    channel?: 'whatsapp' | 'copy_link' | 'direct_link';
+    visitorDeviceId: string;
+    dwellMs: number;
+    isBotSuspected?: boolean;
+  }) {
+    const res = await fetch('/api/rush/share/verify-visit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(rushApi.getToken() ? { Authorization: `Bearer ${rushApi.getToken()}` } : {})
+      },
+      credentials: 'include',
+      body: JSON.stringify(params)
+    });
+    return res.json();
+  },
+
+  async getAdminShareEarn(adminToken: string) {
+    return rushAdminRequest<{ success: boolean; data: any }>('/api/rush/admin/share-earn', adminToken);
   }
 };
 

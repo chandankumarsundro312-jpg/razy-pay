@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Zap,
   ArrowRight,
@@ -30,9 +30,40 @@ function getIncomingInviteCode(): { code: string; fromLink: boolean } {
       url.searchParams.get('r') ||
       '';
 
-    if (!raw && url.pathname.includes('/join/')) {
-      const parts = url.pathname.split('/join/');
+    if (!raw && (url.pathname.includes('/join/') || url.pathname.includes('/ref/'))) {
+      const parts = url.pathname.split(/\/(?:join|ref)\//i);
       if (parts[1]) raw = parts[1].split('/')[0] || '';
+    }
+
+    if (!raw) {
+      const segments = url.pathname.split('/').filter(Boolean);
+      if (segments.length === 1) {
+        const candidate = segments[0];
+        const reserved = new Set([
+          'api',
+          'welcome',
+          'admin',
+          'login',
+          'register',
+          'assets',
+          'public',
+          'index.html',
+          'favicon.ico'
+        ]);
+        if (
+          !reserved.has(candidate.toLowerCase()) &&
+          /^[A-Za-z0-9_-]{4,20}$/.test(candidate)
+        ) {
+          raw = candidate;
+        }
+      }
+    }
+
+    if (!raw && url.hash) {
+      const hashMatch = url.hash.match(/(?:ref|invite|code|r)=([A-Za-z0-9_-]{4,32})/i);
+      if (hashMatch?.[1]) {
+        raw = hashMatch[1];
+      }
     }
 
     const sanitizedFromUrl = raw
@@ -129,9 +160,25 @@ export const RushLanding: React.FC<RushLandingProps> = ({
   onOpenRegister
 }) => {
   const isRunningInApk = useMemo(() => isRunningInWebViewOrApp(), []);
-  const incomingInvite = useMemo(() => getIncomingInviteCode(), []);
+  const [incomingInvite, setIncomingInvite] = useState(() =>
+    getIncomingInviteCode()
+  );
   const [copiedCode, setCopiedCode] = useState(false);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+
+  useEffect(() => {
+    const syncInviteFromUrl = () => {
+      setIncomingInvite(getIncomingInviteCode());
+    };
+    window.addEventListener('popstate', syncInviteFromUrl);
+    window.addEventListener('hashchange', syncInviteFromUrl);
+    return () => {
+      window.removeEventListener('popstate', syncInviteFromUrl);
+      window.removeEventListener('hashchange', syncInviteFromUrl);
+    };
+  }, []);
+
+  const displayReferralCode = incomingInvite.code || 'RAZY99';
 
   const brandName = (config?.brandName || 'RAZY PAY').trim();
   const frontPageBrandName =
@@ -191,7 +238,7 @@ export const RushLanding: React.FC<RushLandingProps> = ({
   ]);
 
   const handleCopyReferralCode = async () => {
-    const textToCopy = incomingInvite.code;
+    const textToCopy = displayReferralCode;
     if (!textToCopy) return;
     try {
       if (
@@ -395,36 +442,35 @@ export const RushLanding: React.FC<RushLandingProps> = ({
                 <span>Download</span>
               </a>
 
-              {/* Preserve Invite Code copy bar cleanly when visitor arrives via a referral link */}
-              {incomingInvite.fromLink && incomingInvite.code && (
-                <div className="w-full rounded-2xl bg-[#13328A]/85 border border-white/20 px-3.5 py-2.5 flex items-center justify-between gap-2 shadow-md">
-                  <div className="text-left min-w-0">
-                    <span className="block text-[10px] font-semibold text-[#B9D4FF] uppercase tracking-wider">
-                      Invite Code
-                    </span>
-                    <span className="font-mono tabular-nums font-bold text-sm text-white tracking-wider truncate block select-all">
-                      {incomingInvite.code}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleCopyReferralCode}
-                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                  >
-                    {copiedCode ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-[#FFB84D]" />
-                        <span>Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy</span>
-                      </>
-                    )}
-                  </button>
+              {/* Auto-sensed Refer Code card directly below Download button */}
+              <div className="w-full rounded-2xl bg-[#13328A]/90 border border-white/25 px-4 py-3 flex items-center justify-between gap-3 shadow-[0_10px_24px_-8px_rgba(7,19,64,0.5)]">
+                <div className="text-left min-w-0">
+                  <span className="block text-[10px] font-bold text-[#BFD7FF] uppercase tracking-wider">
+                    Refer Code
+                  </span>
+                  <span className="font-mono tabular-nums font-black text-lg sm:text-xl text-[#FFB84D] tracking-wider truncate block select-all leading-tight mt-0.5">
+                    {displayReferralCode}
+                  </span>
                 </div>
-              )}
+                <button
+                  type="button"
+                  onClick={handleCopyReferralCode}
+                  className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl bg-white hover:bg-[#EAF2FF] active:scale-[0.97] text-[#133288] font-['Outfit',sans-serif] font-extrabold text-xs shadow-sm transition-all cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF941C]"
+                  aria-label="Copy refer code"
+                >
+                  {copiedCode ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#0B9350] stroke-[2.75]" />
+                      <span className="text-[#0B9350]">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 stroke-[2.4]" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         </section>

@@ -194,6 +194,27 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["userId", "monthKey", "claimedDaysThisMonth", "totalEarnedThisMonthInr"]
+    },
+    "ShareEvent": {
+      "title": "ShareEvent",
+      "type": "object",
+      "description": "Server-verified Share & Earn record awarding ₹1 (100 paise) per genuine verified share",
+      "properties": {
+        "id": { "type": "string" },
+        "sharerUserId": { "type": "string" },
+        "sharerMobile": { "type": "string" },
+        "sharerName": { "type": "string" },
+        "shareCode": { "type": "string" },
+        "channel": { "type": "string", "enum": ["whatsapp", "copy_link", "direct_link", "signup_referral"] },
+        "status": { "type": "string", "enum": ["verified", "rejected"] },
+        "rewardPaise": { "type": "number" },
+        "visitorHash": { "type": "string" },
+        "visitorLabel": { "type": "string" },
+        "verificationReason": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "verifiedAt": { "type": "string" }
+      },
+      "required": ["id", "sharerUserId", "shareCode", "status", "rewardPaise", "createdAt"]
     }
   },
   "firestore": {
@@ -252,6 +273,10 @@
     "/users/{userId}/dailyLoginClaims/{claimId}": {
       "schema": "DailyLoginClaim",
       "description": "User-specific monthly Daily Login ₹10/day reward progress and claims"
+    },
+    "/share_events/{eventId}": {
+      "schema": "ShareEvent",
+      "description": "Global Share & Earn verification and ₹1 reward audit log for user history and admin analytics"
     }
   }
 }

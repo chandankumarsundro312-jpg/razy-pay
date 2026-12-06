@@ -8,7 +8,8 @@ import {
   X,
   RefreshCw,
   Lock,
-  Sparkles
+  Sparkles,
+  UserPlus
 } from 'lucide-react';
 import {
   OrderRewardsStatus,
@@ -33,6 +34,9 @@ interface HomeFeatureGridProps {
   onSuccessMessage: (msg: string) => void;
   onErrorMessage: (msg: string) => void;
   onNavigateToBuy: () => void;
+  onNavigateToInvite?: () => void;
+  referralBonusPercent?: number;
+  openDailyLoginTrigger?: number;
 }
 
 const DEFAULT_TASK_PROGRESS: TaskProgressStatus = {
@@ -151,7 +155,10 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
   onRefreshData,
   onSuccessMessage,
   onErrorMessage,
-  onNavigateToBuy
+  onNavigateToBuy,
+  onNavigateToInvite,
+  referralBonusPercent = 3,
+  openDailyLoginTrigger
 }) => {
   const [taskProgress, setTaskProgress] = useState<TaskProgressStatus>(
     initialTaskProgress || DEFAULT_TASK_PROGRESS
@@ -238,6 +245,12 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (openDailyLoginTrigger && openDailyLoginTrigger > 0) {
+      handleOpenDailyLoginModal();
+    }
+  }, [openDailyLoginTrigger]);
+
   const handleClaimDailyLogin = async () => {
     if (isClaimingDailyLogin || dailyLogin.todayClaimed || !dailyLogin.todayEligible) return;
     setIsClaimingDailyLogin(true);
@@ -283,7 +296,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
 
   return (
     <>
-      {/* 3-Column Equal Quick-Action Buttons Directly Below Total Withdrawn & Total Earned (USDT hidden per user request) */}
+      {/* 3-Column Equal Quick-Action Buttons Directly Below Total Withdrawn & Total Earned (REWARD hidden per user request) */}
       <div className="grid grid-cols-3 gap-2.5 sm:gap-4 w-full">
         {/* 1. TASK Button */}
         <button
@@ -320,38 +333,29 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
           </div>
         </button>
 
-        {/* 3. ORDER COMPLETION REWARD Button (Replaced NOTICE in exact 3rd slot) */}
+        {/* 2. INVITE Button (Directly beside TASK) */}
         <button
           type="button"
-          onClick={handleOpenRewardsModal}
-          className="aspect-square w-full rounded-2xl sm:rounded-3xl bg-slate-900/80 hover:bg-slate-900/95 backdrop-blur-2xl border border-white/15 hover:border-blue-400/40 shadow-xl p-2 sm:p-4 flex flex-col items-center justify-center gap-1.5 sm:gap-2.5 relative overflow-hidden cursor-pointer transition-all group active:scale-95"
+          onClick={() => onNavigateToInvite?.()}
+          className="aspect-square w-full rounded-2xl sm:rounded-3xl bg-slate-900/80 hover:bg-slate-900/95 backdrop-blur-2xl border border-white/15 hover:border-emerald-400/40 shadow-xl p-2 sm:p-4 flex flex-col items-center justify-center gap-1.5 sm:gap-2.5 relative overflow-hidden cursor-pointer transition-all group active:scale-95"
         >
-          <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-blue-400/40 to-transparent pointer-events-none" />
-          <span
-            className={`absolute top-1.5 right-1.5 sm:top-2.5 sm:right-2.5 px-1 sm:px-1.5 py-0.5 rounded-md border text-[7px] sm:text-[10px] font-mono font-black leading-none ${
-              orderRewards.claimableCount > 0
-                ? 'bg-emerald-500/25 border-emerald-400/40 text-emerald-300 animate-pulse'
-                : 'bg-blue-500/20 border-blue-400/30 text-blue-200'
-            }`}
-          >
-            {orderRewards.claimableCount > 0 ? `${orderRewards.claimableCount} Ready` : '₹200'}
+          <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-emerald-400/40 to-transparent pointer-events-none" />
+          <span className="absolute top-1.5 right-1.5 sm:top-2.5 sm:right-2.5 px-1 sm:px-1.5 py-0.5 rounded-md border bg-emerald-500/20 border-emerald-400/30 text-emerald-300 text-[7px] sm:text-[10px] font-mono font-black leading-none">
+            {referralBonusPercent}%
           </span>
-          <div className="w-8 h-8 sm:w-12 sm:h-12 rounded-xl sm:rounded-2xl bg-blue-500/15 border border-blue-400/30 text-blue-300 flex items-center justify-center shadow-inner group-hover:scale-105 transition-transform">
-            <Award className="w-4 h-4 sm:w-6 sm:h-6" />
+          <div className="w-8 h-8 sm:w-12 sm:h-12 rounded-xl sm:rounded-2xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 flex items-center justify-center shadow-inner group-hover:scale-105 transition-transform">
+            <UserPlus className="w-4 h-4 sm:w-6 sm:h-6" />
           </div>
           <div className="text-center space-y-0.5 min-w-0 w-full">
             <span className="font-black text-[10px] sm:text-sm text-white tracking-wider block truncate">
-              REWARD
+              INVITE
             </span>
-            {orderRewards.claimableCount > 0 && (
-              <span className="text-[7px] sm:text-[10px] font-mono font-bold text-blue-300 block truncate leading-tight">
-                Claim Now
-              </span>
-            )}
           </div>
         </button>
 
-        {/* 4. DAILY LOGIN Button (Replaced ORDER in exact 4th slot) */}
+        {/* 3. REWARD tile hidden per user request */}
+
+        {/* 4. DAILY LOGIN Button */}
         <button
           type="button"
           onClick={handleOpenDailyLoginModal}

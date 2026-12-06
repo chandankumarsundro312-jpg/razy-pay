@@ -85,6 +85,11 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    // Share & Earn Verified Events
+    match /share_events/{eventId} {
+      allow read, write: if true;
+    }
+
     // Connection ping
     match /test/{testId} {
       allow read, write: if true;

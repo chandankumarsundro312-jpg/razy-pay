@@ -23,7 +23,11 @@ import {
   OrderRewardsStatus,
   DailyLoginDayItem,
   DailyLoginStatus,
-  RegisteredSettlementWallet
+  RegisteredSettlementWallet,
+  ShareEventRecord,
+  ShareEarnSummary,
+  AdminShareEarnOverview,
+  AdminShareUserSummary
 } from '../types/rushpay';
 import { serverFirestoreSync, CloudHydrationBundle } from './serverFirestoreSync';
 
@@ -130,6 +134,8 @@ export interface RushPayDatabase {
       }
     >
   >;
+  shareEvents?: ShareEventRecord[];
+  sharerFingerprints?: Record<string, string[]>;
 }
 
 const DEFAULT_CONFIG: RushPayPlatformConfig = {
@@ -292,6 +298,17 @@ export class FinancialStore {
     await serverFirestoreSync.flushNow(this.db, timeoutMs);
   }
 
+  public async syncSingleUserToCloudNow(userId: string): Promise<void> {
+    const stored = this.db.users[userId];
+    if (!stored) return;
+    const serverClaims = {
+      taskClaim: this.db.taskClaims?.[userId] || null,
+      orderMilestoneClaims: this.db.orderMilestoneClaims?.[userId] || {},
+      dailyLoginClaims: this.db.dailyLoginClaims?.[userId] || {}
+    };
+    await serverFirestoreSync.syncSingleUserNow(stored, serverClaims);
+  }
+
   public async hydrateAllFromCloud(force = false): Promise<void> {
     if (!serverFirestoreSync.isEnabled()) return;
     const now = Date.now();
@@ -377,6 +394,10 @@ export class FinancialStore {
       const cloudPassHash = uDoc.serverPasswordHash || cred?.serverPasswordHash || '';
       const cloudVerifierSalt = uDoc.verifierSalt || cred?.verifierSalt || undefined;
       const cloudVerifierHash = uDoc.verifierHash || cred?.verifierHash || undefined;
+      const cloudPinHash = uDoc.serverPinHash || cred?.serverPinHash || undefined;
+      const cloudPinSalt = uDoc.serverPinSalt || cred?.serverPinSalt || undefined;
+      const cloudPinUpdatedAt =
+        rawProfile?.pinUpdatedAt || uDoc.pinUpdatedAt || cred?.pinUpdatedAt || undefined;
 
       if (!existing) {
         const rawRefCode = String(rawProfile?.referralCode || uDoc.referralCode || '').trim().toUpperCase();
@@ -396,7 +417,8 @@ export class FinancialStore {
           kycStatus: rawProfile?.kycStatus || 'pending',
           referralCode: refCode,
           referredBy: rawProfile?.referredBy || uDoc.referredBy || undefined,
-          hasPin: Boolean(rawProfile?.hasPin),
+          hasPin: Boolean(rawProfile?.hasPin || uDoc.hasPin || cred?.hasPin || (cloudPinHash && cloudPinSalt)),
+          pinUpdatedAt: cloudPinUpdatedAt,
           failedPinAttempts: Number(rawProfile?.failedPinAttempts || 0),
           createdAt: rawProfile?.createdAt || uDoc.createdAt || new Date().toISOString(),
           lastLoginAt: rawProfile?.lastLoginAt || uDoc.updatedAt || new Date().toISOString(),
@@ -421,8 +443,8 @@ export class FinancialStore {
           profile,
           salt: fallbackSalt,
           passwordHash: fallbackHash,
-          pinHash: uDoc.serverPinHash || undefined,
-          pinSalt: uDoc.serverPinSalt || undefined,
+          pinHash: cloudPinHash,
+          pinSalt: cloudPinSalt,
           syncSalt: cloudVerifierSalt,
           syncVerifierHash: cloudVerifierHash,
           wallet
@@ -488,6 +510,27 @@ export class FinancialStore {
           if (existing.syncSalt !== cloudVerifierSalt || existing.syncVerifierHash !== cloudVerifierHash) {
             existing.syncSalt = cloudVerifierSalt;
             existing.syncVerifierHash = cloudVerifierHash;
+            mergedCount++;
+          }
+        }
+        if (cloudPinHash && cloudPinSalt) {
+          const cloudPinTs = parseTime(cloudPinUpdatedAt || cred?.updatedAt || uDoc.updatedAt);
+          const localPinTs = parseTime(existing.profile.pinUpdatedAt || existing.profile.createdAt);
+          const shouldSyncPin =
+            !existing.pinHash ||
+            !existing.pinSalt ||
+            forceCredentialSync ||
+            (cloudPinTs > 0 && cloudPinTs > localPinTs);
+          if (
+            shouldSyncPin &&
+            (existing.pinHash !== cloudPinHash || existing.pinSalt !== cloudPinSalt || !existing.profile.hasPin)
+          ) {
+            existing.pinHash = cloudPinHash;
+            existing.pinSalt = cloudPinSalt;
+            existing.profile.hasPin = true;
+            if (cloudPinUpdatedAt) {
+              existing.profile.pinUpdatedAt = cloudPinUpdatedAt;
+            }
             mergedCount++;
           }
         }
@@ -618,12 +661,23 @@ export class FinancialStore {
       mergedCount++;
     }
 
+    // 8. Merge Share & Earn Events
+    if (!Array.isArray(this.db.shareEvents)) this.db.shareEvents = [];
+    const shareIds = new Set(this.db.shareEvents.map((e) => e.id));
+    for (const ev of bundle.shareEvents || []) {
+      if (!ev?.id || shareIds.has(ev.id)) continue;
+      this.db.shareEvents.push(ev as ShareEventRecord);
+      shareIds.add(ev.id);
+      mergedCount++;
+    }
+
     // Sort collections newest-first when hydrated
     if (mergedCount > 0) {
       this.db.orders.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
       this.db.withdrawals.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
       this.db.ledger.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
       this.db.referrals.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
+      this.db.shareEvents.sort((a, b) => parseTime(b.createdAt) - parseTime(a.createdAt));
     }
 
     return mergedCount;
@@ -933,22 +987,56 @@ export class FinancialStore {
       serverCodes: parsed.serverCodes || {},
       taskClaims: parsed.taskClaims || {},
       orderMilestoneClaims: parsed.orderMilestoneClaims || {},
-      dailyLoginClaims: parsed.dailyLoginClaims || {}
+      dailyLoginClaims: parsed.dailyLoginClaims || {},
+      shareEvents: Array.isArray(parsed.shareEvents) ? parsed.shareEvents : [],
+      sharerFingerprints: parsed.sharerFingerprints || {}
     };
   }
 
   private load(): RushPayDatabase {
+    let loaded: RushPayDatabase | null = null;
     for (const candidateFile of [DB_FILE, DB_BACKUP_FILE]) {
       try {
         if (fs.existsSync(candidateFile)) {
           const raw = fs.readFileSync(candidateFile, 'utf-8');
           if (raw && raw.trim().length > 2) {
-            return this.parseDbRaw(raw);
+            loaded = this.parseDbRaw(raw);
+            break;
           }
         }
       } catch (e) {
         console.error(`Error loading rushpay db from ${candidateFile}:`, e);
       }
+    }
+
+    // Backfill Transaction Password hash/salt from structured users-backend-store.json if missing in primary DB
+    if (loaded && fs.existsSync(USERS_BACKEND_FILE)) {
+      try {
+        const snapRaw = fs.readFileSync(USERS_BACKEND_FILE, 'utf-8');
+        const snap = JSON.parse(snapRaw);
+        const byMobile = snap?.usersByMobile && typeof snap.usersByMobile === 'object' ? snap.usersByMobile : {};
+        for (const rec of Object.values(byMobile) as any[]) {
+          const uid = rec?.userId || (rec?.mobile ? loaded.mobileIndex?.[rec.mobile] : undefined);
+          if (!uid || !loaded.users[uid]) continue;
+          const u = loaded.users[uid];
+          const snapPinHash = rec?.credentials?.pinHash;
+          const snapPinSalt = rec?.credentials?.pinSalt;
+          if (snapPinHash && snapPinSalt && (!u.pinHash || !u.pinSalt)) {
+            u.pinHash = snapPinHash;
+            u.pinSalt = snapPinSalt;
+            u.profile.hasPin = true;
+            if (rec?.credentials?.pinUpdatedAt && !u.profile.pinUpdatedAt) {
+              u.profile.pinUpdatedAt = rec.credentials.pinUpdatedAt;
+            }
+          }
+        }
+      } catch {
+        // Non-fatal fallback read
+      }
+    }
+
+    if (loaded) {
+      return loaded;
     }
     return {
       users: {},
@@ -969,7 +1057,9 @@ export class FinancialStore {
       serverCodes: {},
       taskClaims: {},
       orderMilestoneClaims: {},
-      dailyLoginClaims: {}
+      dailyLoginClaims: {},
+      shareEvents: [],
+      sharerFingerprints: {}
     };
   }
 
@@ -1023,6 +1113,8 @@ export class FinancialStore {
           salt: stored.salt,
           syncSalt: stored.syncSalt || null,
           syncVerifierHash: stored.syncVerifierHash || null,
+          hasPin: Boolean(stored.profile.hasPin || (stored.pinHash && stored.pinSalt)),
+          pinUpdatedAt: stored.profile.pinUpdatedAt || null,
           pinHash: stored.pinHash || null,
           pinSalt: stored.pinSalt || null
         },
@@ -1413,6 +1505,28 @@ export class FinancialStore {
       mergedCount++;
     }
 
+    // Merge server-side Transaction Password hash/salt if missing locally or newer in cloud backup
+    const backupPinHash = backup.user?.serverPinHash || backup.credential?.serverPinHash || undefined;
+    const backupPinSalt = backup.user?.serverPinSalt || backup.credential?.serverPinSalt || undefined;
+    const backupPinUpdatedAt =
+      backup.user?.profile?.pinUpdatedAt ||
+      backup.user?.pinUpdatedAt ||
+      backup.credential?.pinUpdatedAt ||
+      undefined;
+    if (backupPinHash && backupPinSalt) {
+      const backupPinTs = backupPinUpdatedAt ? new Date(backupPinUpdatedAt).getTime() : 0;
+      const localPinTs = stored.profile.pinUpdatedAt ? new Date(stored.profile.pinUpdatedAt).getTime() : 0;
+      if (!stored.pinHash || !stored.pinSalt || (backupPinTs > 0 && backupPinTs > localPinTs)) {
+        stored.pinHash = backupPinHash;
+        stored.pinSalt = backupPinSalt;
+        stored.profile.hasPin = true;
+        if (backupPinUpdatedAt) {
+          stored.profile.pinUpdatedAt = backupPinUpdatedAt;
+        }
+        mergedCount++;
+      }
+    }
+
     // 2. Merge orders (from orders, deposits, or legacy transactions)
     const existingOrderIds = new Set((this.db.orders || []).map((o) => o.id));
     const incomingOrders: any[] = [
@@ -1705,6 +1819,14 @@ export class FinancialStore {
           ? rawRestoredRef
           : this.generateUniqueInviteCode();
 
+      const fsPinHash = backupUser.serverPinHash || params.firestoreBackup?.credential?.serverPinHash || undefined;
+      const fsPinSalt = backupUser.serverPinSalt || params.firestoreBackup?.credential?.serverPinSalt || undefined;
+      const fsPinUpdatedAt =
+        backupUser.profile?.pinUpdatedAt ||
+        backupUser.pinUpdatedAt ||
+        params.firestoreBackup?.credential?.pinUpdatedAt ||
+        undefined;
+
       const profile: UserProfile = {
         ...(backupUser.profile || {}),
         id: restoredId,
@@ -1715,7 +1837,8 @@ export class FinancialStore {
         accountStatus: backupUser.profile?.accountStatus || 'active',
         kycStatus: backupUser.profile?.kycStatus || 'pending',
         referralCode: restoredRefCode,
-        hasPin: Boolean(backupUser.profile?.hasPin),
+        hasPin: Boolean(backupUser.profile?.hasPin || backupUser.hasPin || (fsPinHash && fsPinSalt)),
+        pinUpdatedAt: fsPinUpdatedAt,
         failedPinAttempts: 0,
         createdAt: backupUser.profile?.createdAt || new Date().toISOString(),
         lastLoginAt: new Date().toISOString(),
@@ -1736,6 +1859,8 @@ export class FinancialStore {
         profile,
         passwordHash,
         salt,
+        pinHash: fsPinHash,
+        pinSalt: fsPinSalt,
         syncSalt: verifier.verifierSalt,
         syncVerifierHash: verifier.verifierHash,
         wallet
@@ -1833,6 +1958,21 @@ export class FinancialStore {
         status: 'pending',
         triggerEvent: 'REFERRAL_BOUND_AWAITING_DEPOSIT',
         createdAt: new Date().toISOString()
+      });
+
+      // Genuine new-user signup via referral/share link counts as a verified Share & Earn reward (+₹1)
+      // unless this signup user was already rewarded
+      const signupVisitorHash = crypto
+        .createHash('sha256')
+        .update(`signup:${referredBy}:${newUserId}`)
+        .digest('hex')
+        .slice(0, 24);
+      this.creditVerifiedShareRewardInternal({
+        sharerUserId: referredBy,
+        channel: 'signup_referral',
+        visitorHash: signupVisitorHash,
+        visitorLabel: `New User ${cleanMobile.slice(0, 2)}******${cleanMobile.slice(-2)}`,
+        verificationReason: 'Verified new user registration via share link'
       });
     }
 
@@ -2186,19 +2326,43 @@ export class FinancialStore {
   }
 
   // --- PIN MANAGEMENT ---
-  public setTransactionPin(userId: string, pin: string): void {
+  public setTransactionPin(userId: string, pin: string, oldPin?: string): { hasPin: boolean; pinUpdatedAt: string } {
     const user = this.db.users[userId];
     if (!user) throw new Error('User not found');
-    if (!/^\d{4,6}$/.test(pin)) {
-      throw new Error('Transaction PIN must be 4 to 6 numeric digits');
+
+    const cleanedPin = String(pin || '').trim();
+    if (!/^\d{6}$/.test(cleanedPin)) {
+      throw new Error('Transaction Password must be exactly 6 numeric digits');
     }
+
+    if (user.profile.hasPin && user.pinHash && user.pinSalt) {
+      const cleanedOldPin = String(oldPin || '').trim();
+      if (!/^\d{6}$/.test(cleanedOldPin)) {
+        throw new Error('Please enter your 6-digit Old Transaction Password');
+      }
+      if (!verifyHashSecret(cleanedOldPin, user.pinSalt, user.pinHash)) {
+        throw new Error('Old Transaction Password is incorrect');
+      }
+      if (cleanedOldPin === cleanedPin) {
+        throw new Error('New Transaction Password must be different from Old Transaction Password');
+      }
+    }
+
     const pinSalt = crypto.randomBytes(16).toString('hex');
-    user.pinHash = hashSecret(pin, pinSalt);
+    const pinUpdatedAt = new Date().toISOString();
+    user.pinHash = hashSecret(cleanedPin, pinSalt);
     user.pinSalt = pinSalt;
     user.profile.hasPin = true;
+    user.profile.pinUpdatedAt = pinUpdatedAt;
     user.profile.failedPinAttempts = 0;
     user.profile.pinLockedUntil = undefined;
+    this.appendTransactionJournal('TRANSACTION_PIN_SAVED', {
+      userId: user.profile.id,
+      mobile: user.profile.mobile,
+      pinUpdatedAt
+    });
     this.save();
+    return { hasPin: true, pinUpdatedAt };
   }
 
   public verifyTransactionPin(userId: string, pin: string): boolean {
@@ -2212,8 +2376,8 @@ export class FinancialStore {
       throw new Error('PIN entry temporarily locked due to repeated incorrect attempts. Please try again later.');
     }
 
-    const testHash = hashSecret(pin, user.pinSalt);
-    if (testHash !== user.pinHash) {
+    const cleanedPin = String(pin || '').trim();
+    if (!verifyHashSecret(cleanedPin, user.pinSalt, user.pinHash)) {
       user.profile.failedPinAttempts = (user.profile.failedPinAttempts || 0) + 1;
       if (user.profile.failedPinAttempts >= 5) {
         user.profile.pinLockedUntil = new Date(Date.now() + 1800000).toISOString(); // 30 min lockout
@@ -4071,6 +4235,10 @@ export class FinancialStore {
     const user = this.db.users[userId];
     if (!user) return null;
 
+    if (user.pinHash && user.pinSalt && !user.profile.hasPin) {
+      user.profile.hasPin = true;
+    }
+
     // Ensure legacy single upiId / bankAccount profiles also expose savedWallets seamlessly
     if (!Array.isArray(user.profile.savedWallets)) {
       const synthesized: RegisteredSettlementWallet[] = [];
@@ -4135,6 +4303,7 @@ export class FinancialStore {
       if (l.entryType === 'DAILY_LOGIN_REWARD') return 'Daily Login Reward (₹5)';
       if (l.entryType === 'TASK_REWARD') return '7-Day Task Milestone Reward';
       if (l.entryType === 'ORDER_MILESTONE_REWARD') return 'Order Completion Milestone Reward';
+      if (l.entryType === 'SHARE_EARN_REWARD') return 'Share & Earn Verified Share Reward (+₹1)';
       if (l.entryType === 'REFERRAL_REWARD') return 'Referral Invite Bonus';
       if (l.entryType === 'SELL_HOLD') return `Withdrawal ${l.referenceId || ''} funds reserved`.trim();
       if (l.entryType === 'SELL_COMPLETE') return `Withdrawal ${l.referenceId || ''} completed`.trim();
@@ -4176,7 +4345,8 @@ export class FinancialStore {
       'FIRST_DEPOSIT_REWARD',
       'TASK_REWARD',
       'ORDER_MILESTONE_REWARD',
-      'DAILY_LOGIN_REWARD'
+      'DAILY_LOGIN_REWARD',
+      'SHARE_EARN_REWARD'
     ]);
 
     for (const l of recentLedger) {
@@ -4205,6 +4375,7 @@ export class FinancialStore {
       orderRewards: this.getUserOrderRewards(userId),
       taskProgress: this.getUserTaskProgress(userId),
       dailyLogin: this.getUserDailyLoginStatus(userId),
+      shareEarn: this.getUserShareEarnSummary(userId),
       unifiedOrders: this.getUserUnifiedOrders(userId),
       teamStats: {
         totalInvites,
@@ -4852,6 +5023,426 @@ export class FinancialStore {
     });
     this.save();
     return this.db.rates;
+  }
+
+  // --- SHARE & EARN SERVER-SIDE VERIFICATION ENGINE (₹1 PER VERIFIED SHARE) ---
+  public recordSharerFingerprint(userId: string, ipHash?: string, deviceHash?: string): void {
+    if (!this.db.users[userId]) return;
+    if (!this.db.sharerFingerprints) this.db.sharerFingerprints = {};
+    const list = Array.isArray(this.db.sharerFingerprints[userId]) ? this.db.sharerFingerprints[userId] : [];
+    let changed = false;
+    for (const fp of [ipHash, deviceHash]) {
+      if (!fp || fp.length < 8) continue;
+      if (!list.includes(fp)) {
+        list.unshift(fp);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.db.sharerFingerprints[userId] = list.slice(0, 12);
+      this.save(true);
+    }
+  }
+
+  private creditVerifiedShareRewardInternal(params: {
+    sharerUserId: string;
+    channel: ShareEventRecord['channel'];
+    visitorHash: string;
+    visitorIpHash?: string;
+    visitorLabel: string;
+    verificationReason: string;
+  }): ShareEventRecord | null {
+    const sharer = this.db.users[params.sharerUserId];
+    if (!sharer || sharer.profile.accountStatus !== 'active') return null;
+
+    if (!Array.isArray(this.db.shareEvents)) this.db.shareEvents = [];
+
+    // Strict idempotency check: never reward the same visitorHash or visitorIpHash twice for the same sharer
+    const alreadyVerified = this.db.shareEvents.some(
+      (e) =>
+        e.sharerUserId === params.sharerUserId &&
+        e.status === 'verified' &&
+        (e.visitorHash === params.visitorHash ||
+          (params.visitorIpHash && e.visitorIpHash && e.visitorIpHash === params.visitorIpHash))
+    );
+    if (alreadyVerified) return null;
+
+    const REWARD_PAISE = 100; // ₹1 per verified share
+    const nowIso = new Date().toISOString();
+    const balanceBefore = sharer.wallet.availablePaise;
+    sharer.wallet.availablePaise += REWARD_PAISE;
+    sharer.wallet.totalEarnedPaise += REWARD_PAISE;
+    sharer.wallet.updatedAt = nowIso;
+
+    const eventId = `shr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const record: ShareEventRecord = {
+      id: eventId,
+      sharerUserId: sharer.profile.id,
+      sharerMobile: sharer.profile.mobile,
+      sharerName: sharer.profile.fullName,
+      shareCode: sharer.profile.referralCode,
+      channel: params.channel,
+      status: 'verified',
+      rewardPaise: REWARD_PAISE,
+      visitorHash: params.visitorHash,
+      visitorIpHash: params.visitorIpHash,
+      visitorLabel: params.visitorLabel,
+      verificationReason: params.verificationReason,
+      createdAt: nowIso,
+      verifiedAt: nowIso
+    };
+
+    this.db.shareEvents.unshift(record);
+    if (this.db.shareEvents.length > 5000) {
+      this.db.shareEvents = this.db.shareEvents.slice(0, 5000);
+    }
+
+    this.db.ledger.unshift({
+      id: `led_shr_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      userId: sharer.profile.id,
+      relatedOrderId: eventId,
+      entryType: 'SHARE_EARN_REWARD',
+      type: 'reward',
+      amountPaise: REWARD_PAISE,
+      balanceBeforePaise: balanceBefore,
+      balanceAfterPaise: sharer.wallet.availablePaise,
+      description: `Share & Earn Verified Share Reward (+₹1) · ${params.visitorLabel}`,
+      referenceId: eventId,
+      createdAt: nowIso
+    });
+
+    this.appendTransactionJournal('SHARE_EARN_VERIFIED', {
+      eventId,
+      sharerUserId: sharer.profile.id,
+      sharerMobile: sharer.profile.mobile,
+      rewardPaise: REWARD_PAISE,
+      channel: params.channel
+    });
+
+    return record;
+  }
+
+  private logRejectedShareAttempt(params: {
+    sharerUserId: string;
+    channel: ShareEventRecord['channel'];
+    visitorHash: string;
+    visitorIpHash?: string;
+    visitorLabel: string;
+    verificationReason: string;
+  }): void {
+    const sharer = this.db.users[params.sharerUserId];
+    if (!sharer) return;
+    if (!Array.isArray(this.db.shareEvents)) this.db.shareEvents = [];
+
+    // Deduplicate identical rejected attempts within 15 minutes so spammers cannot bloat the DB
+    const fifteenMinAgo = Date.now() - 15 * 60 * 1000;
+    const recentDup = this.db.shareEvents.some(
+      (e) =>
+        e.sharerUserId === params.sharerUserId &&
+        e.status === 'rejected' &&
+        e.visitorHash === params.visitorHash &&
+        e.verificationReason === params.verificationReason &&
+        new Date(e.createdAt).getTime() >= fifteenMinAgo
+    );
+    if (recentDup) return;
+
+    const nowIso = new Date().toISOString();
+    const record: ShareEventRecord = {
+      id: `shr_rej_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      sharerUserId: sharer.profile.id,
+      sharerMobile: sharer.profile.mobile,
+      sharerName: sharer.profile.fullName,
+      shareCode: sharer.profile.referralCode,
+      channel: params.channel,
+      status: 'rejected',
+      rewardPaise: 0,
+      visitorHash: params.visitorHash,
+      visitorIpHash: params.visitorIpHash,
+      visitorLabel: params.visitorLabel,
+      verificationReason: params.verificationReason,
+      createdAt: nowIso
+    };
+    this.db.shareEvents.unshift(record);
+    if (this.db.shareEvents.length > 5000) {
+      this.db.shareEvents = this.db.shareEvents.slice(0, 5000);
+    }
+    this.save();
+  }
+
+  public verifyAndRecordShareVisit(params: {
+    shareCode: string;
+    channel?: ShareEventRecord['channel'];
+    visitorDeviceHash: string;
+    visitorIpHash: string;
+    userAgent: string;
+    visitorUserId?: string | null;
+    isBotSuspected?: boolean;
+    dwellMs?: number;
+  }): { verified: boolean; rewardInr: number; reason: string; eventId?: string } {
+    const cleanedCode = String(params.shareCode || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '');
+    if (!cleanedCode) {
+      return { verified: false, rewardInr: 0, reason: 'Invalid share code' };
+    }
+
+    const sharerUserId = this.db.referralCodeIndex[cleanedCode];
+    if (!sharerUserId || !this.db.users[sharerUserId]) {
+      return { verified: false, rewardInr: 0, reason: 'Share link owner not found' };
+    }
+
+    const sharer = this.db.users[sharerUserId];
+    if (sharer.profile.accountStatus !== 'active') {
+      return { verified: false, rewardInr: 0, reason: 'Sharer account is not active' };
+    }
+
+    const channel: ShareEventRecord['channel'] =
+      params.channel === 'whatsapp' || params.channel === 'copy_link' || params.channel === 'signup_referral'
+        ? params.channel
+        : 'direct_link';
+    const ua = String(params.userAgent || '').trim();
+    const visitorLabel = `Visitor #${params.visitorDeviceHash.slice(0, 6).toUpperCase()}`;
+
+    // 1. Strict Bot, Crawler & Link-Preview Blocker (blocks WhatsApp/Telegram link preview scrapers & headless bots)
+    const botPattern =
+      /bot|crawler|spider|slurp|curl|wget|python|node-fetch|axios|postman|headless|phantom|selenium|puppeteer|playwright|lighthouse|whatsapp|facebookexternalhit|facebot|telegrambot|twitterbot|slackbot|discordbot|preview|scraper|httpclient|okhttp|java\//i;
+    if (params.isBotSuspected || ua.length < 16 || botPattern.test(ua)) {
+      return { verified: false, rewardInr: 0, reason: 'Automated or preview bot traffic blocked' };
+    }
+
+    // 2. Genuine browser dwell time verification (blocks instant script/fetch pings)
+    const dwellMs = Number(params.dwellMs || 0);
+    if (!Number.isFinite(dwellMs) || dwellMs < 1500) {
+      return { verified: false, rewardInr: 0, reason: 'Incomplete visit verification' };
+    }
+
+    if (!Array.isArray(this.db.shareEvents)) this.db.shareEvents = [];
+
+    // 3. Self-Share Blocker (own logged-in session OR sharer's known device/IP hash)
+    const sharerFps = this.db.sharerFingerprints?.[sharerUserId] || [];
+    if (
+      (params.visitorUserId && params.visitorUserId === sharerUserId) ||
+      sharerFps.includes(params.visitorDeviceHash) ||
+      sharerFps.includes(params.visitorIpHash)
+    ) {
+      this.logRejectedShareAttempt({
+        sharerUserId,
+        channel,
+        visitorHash: params.visitorDeviceHash,
+        visitorIpHash: params.visitorIpHash,
+        visitorLabel,
+        verificationReason: 'Self-share blocked (same account, device, or network)'
+      });
+      return { verified: false, rewardInr: 0, reason: 'Self-share is not eligible for rewards' };
+    }
+
+    // 4. Duplicate Visitor / Repeated Click Blocker (per sharer: unique device & unique IP)
+    const duplicateForSharer = this.db.shareEvents.some(
+      (e) =>
+        e.sharerUserId === sharerUserId &&
+        e.status === 'verified' &&
+        (e.visitorHash === params.visitorDeviceHash ||
+          (e.visitorIpHash && e.visitorIpHash === params.visitorIpHash))
+    );
+    if (duplicateForSharer) {
+      this.logRejectedShareAttempt({
+        sharerUserId,
+        channel,
+        visitorHash: params.visitorDeviceHash,
+        visitorIpHash: params.visitorIpHash,
+        visitorLabel,
+        verificationReason: 'Duplicate visitor blocked (already counted once)'
+      });
+      return { verified: false, rewardInr: 0, reason: 'Duplicate click already recorded' };
+    }
+
+    // 5. Cross-user Visitor Cooldown (same device/IP cannot farm multiple sharers within 10 minutes)
+    const tenMinAgo = Date.now() - 10 * 60 * 1000;
+    const recentGlobalCredit = this.db.shareEvents.some(
+      (e) =>
+        e.status === 'verified' &&
+        (e.visitorHash === params.visitorDeviceHash ||
+          (e.visitorIpHash && e.visitorIpHash === params.visitorIpHash)) &&
+        new Date(e.createdAt).getTime() >= tenMinAgo
+    );
+    if (recentGlobalCredit) {
+      this.logRejectedShareAttempt({
+        sharerUserId,
+        channel,
+        visitorHash: params.visitorDeviceHash,
+        visitorIpHash: params.visitorIpHash,
+        visitorLabel,
+        verificationReason: 'Cooldown active (recent verified visit from this device)'
+      });
+      return { verified: false, rewardInr: 0, reason: 'Visitor cooldown active' };
+    }
+
+    // 6. Anti-Farming Velocity & Daily Cap per Sharer (max 100 verified shares / IST day, min 15s spacing)
+    const todayIst = toIstDateKey(new Date());
+    const verifiedToday = this.db.shareEvents.filter(
+      (e) =>
+        e.sharerUserId === sharerUserId &&
+        e.status === 'verified' &&
+        toIstDateKey(e.verifiedAt || e.createdAt) === todayIst
+    );
+    if (verifiedToday.length >= 100) {
+      this.logRejectedShareAttempt({
+        sharerUserId,
+        channel,
+        visitorHash: params.visitorDeviceHash,
+        visitorIpHash: params.visitorIpHash,
+        visitorLabel,
+        verificationReason: 'Daily verified share limit reached (100/day)'
+      });
+      return { verified: false, rewardInr: 0, reason: 'Daily verified share limit reached' };
+    }
+
+    const latestVerified = verifiedToday[0];
+    if (latestVerified && Date.now() - new Date(latestVerified.createdAt).getTime() < 15_000) {
+      this.logRejectedShareAttempt({
+        sharerUserId,
+        channel,
+        visitorHash: params.visitorDeviceHash,
+        visitorIpHash: params.visitorIpHash,
+        visitorLabel,
+        verificationReason: 'Rapid burst rate-limit triggered'
+      });
+      return { verified: false, rewardInr: 0, reason: 'Rate limit active' };
+    }
+
+    // 7. ALL CHECKS PASSED — Credit ₹1 atomically
+    const credited = this.creditVerifiedShareRewardInternal({
+      sharerUserId,
+      channel,
+      visitorHash: params.visitorDeviceHash,
+      visitorIpHash: params.visitorIpHash,
+      visitorLabel,
+      verificationReason: 'Verified unique visitor'
+    });
+
+    if (!credited) {
+      return { verified: false, rewardInr: 0, reason: 'Duplicate share prevented' };
+    }
+
+    this.save();
+    return {
+      verified: true,
+      rewardInr: 1,
+      reason: 'Verified share credited (+₹1)',
+      eventId: credited.id
+    };
+  }
+
+  public getUserShareEarnSummary(userId: string): ShareEarnSummary {
+    const user = this.db.users[userId];
+    const events = (this.db.shareEvents || [])
+      .filter((e) => e.sharerUserId === userId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const verifiedEvents = events.filter((e) => e.status === 'verified');
+    const rejectedEvents = events.filter((e) => e.status === 'rejected');
+    const totalVerifiedShares = verifiedEvents.length;
+    const totalEarnedPaise = verifiedEvents.reduce((sum, e) => sum + (e.rewardPaise || 0), 0);
+    const todayIst = toIstDateKey(new Date());
+    const dailyVerifiedCount = verifiedEvents.filter(
+      (e) => toIstDateKey(e.verifiedAt || e.createdAt) === todayIst
+    ).length;
+
+    const milestones = [1, 10, 50, 100].map((target) => ({
+      target,
+      rewardInr: target,
+      reached: totalVerifiedShares >= target
+    }));
+
+    return {
+      shareCode: user?.profile?.referralCode || '',
+      rewardPerShareInr: 1,
+      totalShares: events.length,
+      totalVerifiedShares,
+      totalRejectedShares: rejectedEvents.length,
+      totalEarnedPaise,
+      totalEarnedInr: Math.round(totalEarnedPaise / 100),
+      dailyVerifiedCount,
+      dailyLimit: 100,
+      milestones,
+      history: events.slice(0, 50)
+    };
+  }
+
+  public getAdminShareEarnOverview(): AdminShareEarnOverview {
+    const events = [...(this.db.shareEvents || [])].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+
+    const byUser = new Map<string, AdminShareUserSummary>();
+    for (const stored of Object.values(this.db.users || {})) {
+      if (!stored?.profile?.id) continue;
+      byUser.set(stored.profile.id, {
+        userId: stored.profile.id,
+        fullName: stored.profile.fullName,
+        mobile: stored.profile.mobile,
+        referralCode: stored.profile.referralCode,
+        totalShares: 0,
+        verifiedShares: 0,
+        rejectedShares: 0,
+        totalRewardPaise: 0,
+        totalRewardInr: 0
+      });
+    }
+
+    let totalVerified = 0;
+    let totalRejected = 0;
+    let totalRewardsPaise = 0;
+
+    for (const ev of events) {
+      let row = byUser.get(ev.sharerUserId);
+      if (!row) {
+        row = {
+          userId: ev.sharerUserId,
+          fullName: ev.sharerName || 'User',
+          mobile: ev.sharerMobile || '',
+          referralCode: ev.shareCode || '',
+          totalShares: 0,
+          verifiedShares: 0,
+          rejectedShares: 0,
+          totalRewardPaise: 0,
+          totalRewardInr: 0
+        };
+        byUser.set(ev.sharerUserId, row);
+      }
+      row.totalShares += 1;
+      if (ev.status === 'verified') {
+        row.verifiedShares += 1;
+        row.totalRewardPaise += ev.rewardPaise || 0;
+        row.totalRewardInr = Math.round(row.totalRewardPaise / 100);
+        totalVerified += 1;
+        totalRewardsPaise += ev.rewardPaise || 0;
+      } else {
+        row.rejectedShares += 1;
+        totalRejected += 1;
+      }
+      if (!row.lastShareAt || new Date(ev.createdAt).getTime() > new Date(row.lastShareAt).getTime()) {
+        row.lastShareAt = ev.createdAt;
+      }
+    }
+
+    const userSummaries = Array.from(byUser.values()).sort(
+      (a, b) =>
+        b.verifiedShares - a.verifiedShares ||
+        b.totalShares - a.totalShares ||
+        a.fullName.localeCompare(b.fullName)
+    );
+
+    return {
+      totalSharesAllUsers: events.length,
+      totalVerifiedSharesAllUsers: totalVerified,
+      totalRejectedSharesAllUsers: totalRejected,
+      totalRewardsDistributedPaise: totalRewardsPaise,
+      totalRewardsDistributedInr: Math.round(totalRewardsPaise / 100),
+      userSummaries,
+      recentEvents: events.slice(0, 100)
+    };
   }
 
   public updateConfig(newConfig: Partial<RushPayPlatformConfig>, adminName: string = 'SuperAdmin'): RushPayPlatformConfig {

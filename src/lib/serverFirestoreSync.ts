@@ -137,6 +137,7 @@ export interface CloudHydrationBundle {
   referrals: Record<string, any>[];
   notifications: Record<string, any>[];
   auditLogs: Record<string, any>[];
+  shareEvents?: Record<string, any>[];
   platformConfig: Record<string, any> | null;
   exchangeRates: Record<string, any> | null;
 }
@@ -359,6 +360,7 @@ class ServerFirestoreSync {
         referrals,
         notifications,
         auditLogs,
+        shareEvents,
         platformConfig,
         exchangeRates
       ] = await Promise.all([
@@ -370,6 +372,7 @@ class ServerFirestoreSync {
         this.queryCollection('referrals', { limit: 1500 }),
         this.queryCollection('notifications', { limit: 200 }),
         this.queryCollection('auditLogs', { limit: 250 }),
+        this.queryCollection('share_events', { limit: 2000 }),
         this.getDocument('settings', 'platformConfig'),
         this.getDocument('settings', 'exchangeRates')
       ]);
@@ -383,6 +386,7 @@ class ServerFirestoreSync {
         referrals,
         notifications,
         auditLogs,
+        shareEvents,
         platformConfig,
         exchangeRates
       };
@@ -477,43 +481,10 @@ class ServerFirestoreSync {
         orderMilestoneClaims: db.orderMilestoneClaims?.[uid] || {},
         dailyLoginClaims: db.dailyLoginClaims?.[uid] || {}
       };
-
-      const userPayload: Record<string, any> = {
-        id: uid,
-        mobile: cleanMobile,
-        referralCode: stored.profile.referralCode || null,
-        referredBy: stored.profile.referredBy || null,
-        profile: stored.profile,
-        wallet: stored.wallet,
-        serverSalt: stored.salt,
-        serverPasswordHash: stored.passwordHash,
-        serverClaims,
-        updatedAt: stored.wallet?.updatedAt || stored.profile.lastLoginAt || stored.profile.createdAt
-      };
-      if (stored.syncSalt && stored.syncVerifierHash) {
-        userPayload.verifierSalt = stored.syncSalt;
-        userPayload.verifierHash = stored.syncVerifierHash;
-      }
-      if (stored.pinHash && stored.pinSalt) {
-        userPayload.serverPinHash = stored.pinHash;
-        userPayload.serverPinSalt = stored.pinSalt;
-      }
+      const { userPayload, credPayload } = this.buildUserPayloads(stored, serverClaims);
       queueDoc('users', uid, userPayload);
 
-      if (cleanMobile.length >= 10) {
-        const credPayload: Record<string, any> = {
-          userId: uid,
-          mobile: cleanMobile,
-          fullName: stored.profile.fullName || '',
-          referralCode: stored.profile.referralCode || '',
-          serverSalt: stored.salt,
-          serverPasswordHash: stored.passwordHash,
-          updatedAt: userPayload.updatedAt
-        };
-        if (stored.syncSalt && stored.syncVerifierHash) {
-          credPayload.verifierSalt = stored.syncSalt;
-          credPayload.verifierHash = stored.syncVerifierHash;
-        }
+      if (cleanMobile.length >= 10 && credPayload) {
         queueDoc('user_credentials', cleanMobile, credPayload);
       }
     }
@@ -560,6 +531,12 @@ class ServerFirestoreSync {
     for (const log of (db.auditLogs || []).slice(0, 200)) {
       if (!log?.id) continue;
       queueDoc('auditLogs', log.id, log as unknown as Record<string, any>);
+    }
+
+    // 9. Share & Earn Verified/Audited Events (latest 1000)
+    for (const ev of (db.shareEvents || []).slice(0, 1000)) {
+      if (!ev?.id) continue;
+      queueDoc('share_events', ev.id, ev as unknown as Record<string, any>);
     }
 
     return tasks;
@@ -628,6 +605,108 @@ class ServerFirestoreSync {
       this.inflightSync = null;
     });
     return this.inflightSync;
+  }
+
+  private buildUserPayloads(
+    stored: StoredUser,
+    serverClaims: Record<string, any>
+  ): { userPayload: Record<string, any>; credPayload: Record<string, any> | null } {
+    const uid = stored.profile.id;
+    const cleanMobile = String(stored.profile.mobile || '').replace(/\D/g, '');
+    const timestamps = [
+      stored.wallet?.updatedAt,
+      stored.profile.pinUpdatedAt,
+      stored.profile.lastLoginAt,
+      stored.profile.createdAt
+    ].filter((t): t is string => typeof t === 'string' && t.length > 0);
+    const latestUpdatedAt =
+      timestamps.sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0] || new Date().toISOString();
+
+    const hasServerPin = Boolean(stored.pinHash && stored.pinSalt);
+    const userPayload: Record<string, any> = {
+      id: uid,
+      mobile: cleanMobile,
+      referralCode: stored.profile.referralCode || null,
+      referredBy: stored.profile.referredBy || null,
+      profile: {
+        ...stored.profile,
+        hasPin: Boolean(stored.profile.hasPin || hasServerPin)
+      },
+      wallet: stored.wallet,
+      serverSalt: stored.salt,
+      serverPasswordHash: stored.passwordHash,
+      hasPin: Boolean(stored.profile.hasPin || hasServerPin),
+      serverClaims,
+      updatedAt: latestUpdatedAt
+    };
+    if (stored.profile.pinUpdatedAt) {
+      userPayload.pinUpdatedAt = stored.profile.pinUpdatedAt;
+    }
+    if (stored.syncSalt && stored.syncVerifierHash) {
+      userPayload.verifierSalt = stored.syncSalt;
+      userPayload.verifierHash = stored.syncVerifierHash;
+    }
+    if (stored.pinHash && stored.pinSalt) {
+      userPayload.serverPinHash = stored.pinHash;
+      userPayload.serverPinSalt = stored.pinSalt;
+    }
+
+    let credPayload: Record<string, any> | null = null;
+    if (cleanMobile.length >= 10) {
+      credPayload = {
+        userId: uid,
+        mobile: cleanMobile,
+        fullName: stored.profile.fullName || '',
+        referralCode: stored.profile.referralCode || '',
+        serverSalt: stored.salt,
+        serverPasswordHash: stored.passwordHash,
+        hasPin: Boolean(stored.profile.hasPin || hasServerPin),
+        updatedAt: latestUpdatedAt
+      };
+      if (stored.profile.pinUpdatedAt) {
+        credPayload.pinUpdatedAt = stored.profile.pinUpdatedAt;
+      }
+      if (stored.syncSalt && stored.syncVerifierHash) {
+        credPayload.verifierSalt = stored.syncSalt;
+        credPayload.verifierHash = stored.syncVerifierHash;
+      }
+      if (stored.pinHash && stored.pinSalt) {
+        credPayload.serverPinHash = stored.pinHash;
+        credPayload.serverPinSalt = stored.pinSalt;
+      }
+    }
+
+    return { userPayload, credPayload };
+  }
+
+  public async syncSingleUserNow(stored: StoredUser, serverClaims: Record<string, any>): Promise<void> {
+    if (!this.config || !stored?.profile?.id) return;
+    const uid = stored.profile.id;
+    const cleanMobile = String(stored.profile.mobile || '').replace(/\D/g, '');
+    const { userPayload, credPayload } = this.buildUserPayloads(stored, serverClaims);
+
+    const writeOne = async (collectionPath: string, docId: string, payload: Record<string, any>) => {
+      const safe = sanitizeForDocLimit(payload);
+      const cacheKey = `${collectionPath}/${docId}`;
+      const hash = digestPayload(safe);
+      const status = await this.upsertDocument(collectionPath, docId, safe);
+      if (status === 'ok') {
+        this.syncedHashes.set(cacheKey, hash);
+        return true;
+      }
+      return false;
+    };
+
+    const results = await Promise.all([
+      writeOne('users', uid, userPayload),
+      cleanMobile.length >= 10 && credPayload
+        ? writeOne('user_credentials', cleanMobile, credPayload)
+        : Promise.resolve(false)
+    ]);
+
+    if (results.some(Boolean)) {
+      this.saveSyncedHashCache();
+    }
   }
 
   public async flushNow(db: RushPayDatabase, timeoutMs = 1500): Promise<void> {

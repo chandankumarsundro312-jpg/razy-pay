@@ -108,3 +108,30 @@ button, a {
   transition: transform 0.65s cubic-bezier(0.4, 0.2, 0.2, 1);
 }
 
+@keyframes bannerGlassSweep {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.75;
+  }
+  80% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translateX(240%) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+.banner-glass-sweep {
+  animation: bannerGlassSweep 1.15s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .banner-glass-sweep {
+    animation: none;
+    opacity: 0;
+  }
+}

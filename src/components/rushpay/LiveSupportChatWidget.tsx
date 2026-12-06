@@ -37,6 +37,167 @@ import {
 } from '../../lib/liveChatService';
 
 const CUSTOMER_MESSAGING_ALLOWED = false;
+const DEMO_CHAT_ENABLED = true;
+const DEMO_AGENT_NAME = 'RAZY PAY Agent Support';
+const DEMO_HISTORY_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours rolling history
+const DEMO_CHAT_STORAGE_KEY = 'razypay_demo_chat_2h_history_v2';
+const USER_SEND_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes cooldown per user send
+
+const DEMO_MEMBER_NAMES = [
+  'Rahul Verma',
+  'Amit Kumar',
+  'Sandeep Yadav',
+  'Vikash Sharma',
+  'Deepak Patel',
+  'Rohit Singh',
+  'Manish Gupta',
+  'Karan Thakur',
+  'Ankit Mishra',
+  'Saurabh Tiwari',
+  'Nitin Chauhan',
+  'Prashant Das',
+  'Rakesh Maurya',
+  'Harsh Raj',
+  'Sunil Sahu',
+  'Pankaj Joshi',
+  'Vivek Chauhan',
+  'Ashish Dubey',
+  'Gaurav Sinha',
+  'Mohit Agarwal'
+];
+
+const DEMO_AGENT_REPLIES = [
+  (code: string) => `Received! Refer code ${code} has been prioritized for fast sell processing ✅`,
+  (code: string) => `Thank you! We have verified refer code ${code} — your sell order is moving on priority ⚡`,
+  (code: string) => `Got it! Refer code ${code} is queued in fast-track settlement. Please stay online 👍`,
+  (code: string) => `Noted! Team is processing sell requests under refer code ${code} swiftly ✅`,
+  (code: string) => `Confirmed for ${code}! Fast sell priority has been activated for your account 🚀`
+];
+
+function generateDemoReferCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i += 1) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
+function pruneDemoToTwoHours(list: ChatMessage[], nowMs = Date.now()): ChatMessage[] {
+  const cutoff = nowMs - DEMO_HISTORY_WINDOW_MS;
+  return list
+    .filter((m) => {
+      const ts = Date.parse(m.createdAt || '');
+      return Number.isFinite(ts) && ts >= cutoff && ts <= nowMs + 5_000;
+    })
+    .sort((a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || ''))
+    .slice(-260);
+}
+
+function generateDemoPairsInRange(
+  startMs: number,
+  endMs: number,
+  agentName: string,
+  seedOffset = 0
+): ChatMessage[] {
+  const generated: ChatMessage[] = [];
+  if (endMs - startMs < 45_000) return generated;
+
+  let cursor = startMs + 30_000;
+  let idx = seedOffset;
+  while (cursor < endMs - 25_000) {
+    const memberName = DEMO_MEMBER_NAMES[idx % DEMO_MEMBER_NAMES.length];
+    const demoCode = generateDemoReferCode();
+    const replyFn = DEMO_AGENT_REPLIES[idx % DEMO_AGENT_REPLIES.length];
+    const replyDelayMs = 14_000 + ((idx * 7919) % 24_000); // 14s - 38s
+    const replyTs = Math.min(cursor + replyDelayMs, endMs - 5_000);
+
+    generated.push({
+      id: `demo_hist_u_${cursor}_${idx}`,
+      conversationId: 'demo_chat',
+      senderRole: 'customer',
+      senderName: memberName,
+      body: `hey my refer code is ${demoCode}. Please sell fast`,
+      attachments: [],
+      deliveryStatus: 'read',
+      createdAt: new Date(cursor).toISOString(),
+      isDemo: true
+    });
+
+    generated.push({
+      id: `demo_hist_a_${replyTs}_${idx}`,
+      conversationId: 'demo_chat',
+      senderRole: 'agent',
+      senderName: agentName,
+      body: replyFn(demoCode),
+      attachments: [],
+      deliveryStatus: 'read',
+      createdAt: new Date(replyTs).toISOString(),
+      isDemo: true
+    });
+
+    // Natural 2.5 to 4.5 min spacing across the 2-hour window
+    const stepMs = 150_000 + ((idx * 31_337) % 120_000);
+    cursor += stepMs;
+    idx += 1;
+  }
+  return generated;
+}
+
+function persistTwoHourDemoHistory(list: ChatMessage[]): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(DEMO_CHAT_STORAGE_KEY, JSON.stringify(list));
+    }
+  } catch {
+    // ignore storage quota restrictions
+  }
+}
+
+function hydrateTwoHourDemoHistory(agentName = DEMO_AGENT_NAME): ChatMessage[] {
+  const nowMs = Date.now();
+  const twoHoursAgoMs = nowMs - DEMO_HISTORY_WINDOW_MS;
+  let existing: ChatMessage[] = [];
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(DEMO_CHAT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          existing = pruneDemoToTwoHours(parsed, nowMs);
+        }
+      }
+    }
+  } catch {
+    existing = [];
+  }
+
+  let combined = [...existing];
+  if (combined.length === 0) {
+    // Fresh start: populate full 2-hour history from (now - 2h) right up to now
+    combined = generateDemoPairsInRange(twoHoursAgoMs, nowMs, agentName, Math.floor(nowMs / 60_000) % 20);
+  } else {
+    const oldestTs = Date.parse(combined[0].createdAt || '');
+    const newestTs = Date.parse(combined[combined.length - 1].createdAt || '');
+
+    // Backfill earlier messages if oldest stored message doesn't reach 2 hours back
+    if (Number.isFinite(oldestTs) && oldestTs > twoHoursAgoMs + 6 * 60 * 1000) {
+      const earlier = generateDemoPairsInRange(twoHoursAgoMs, oldestTs - 45_000, agentName, 3);
+      combined = [...earlier, ...combined];
+    }
+
+    // Catch up messages if user returned after tab/browser was closed
+    if (Number.isFinite(newestTs) && nowMs - newestTs > 90_000) {
+      const recent = generateDemoPairsInRange(newestTs + 35_000, nowMs, agentName, combined.length);
+      combined = [...combined, ...recent];
+    }
+  }
+
+  const finalHistory = pruneDemoToTwoHours(combined, nowMs);
+  persistTwoHourDemoHistory(finalHistory);
+  return finalHistory;
+}
 
 interface LiveSupportChatWidgetProps {
   currentUser: UserProfile | null;
@@ -150,6 +311,17 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
   }, [isOpen]);
 
   const assignedAgent = useMemo(() => {
+    if (DEMO_CHAT_ENABLED) {
+      return {
+        id: 'agent_razypay_support',
+        name: DEMO_AGENT_NAME,
+        roleTitle: '24/7 Priority Support',
+        avatarInitials: 'RP',
+        avatarColor: '#2563eb',
+        isOnline: true,
+        lastSeenAt: new Date().toISOString()
+      };
+    }
     if (conversation?.assignedAgentId) {
       const found = agents.find((a) => a.id === conversation.assignedAgentId);
       if (found) return found;
@@ -160,7 +332,7 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
         name:
           conversation?.assignedAgentName && conversation.assignedAgentName !== 'Priya Sharma'
             ? conversation.assignedAgentName
-            : 'RAZY PAY Agent Support',
+            : DEMO_AGENT_NAME,
         roleTitle: 'Senior Support Specialist',
         avatarInitials: 'RP',
         avatarColor: '#2563eb',
@@ -343,8 +515,222 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
     };
   }, [isOpen]);
 
-  // Real messages only (demo feed turned off, welcome system banner hidden)
+  const [demoFeedMessages, setDemoFeedMessages] = useState<ChatMessage[]>(() =>
+    hydrateTwoHourDemoHistory(DEMO_AGENT_NAME)
+  );
+  const cooldownStorageKey = `razypay_demo_send_cooldown_until_${currentUser?.id || 'guest'}`;
+  const [cooldownRemainingSec, setCooldownRemainingSec] = useState<number>(() => {
+    try {
+      const savedUntil = Number(window.localStorage.getItem(cooldownStorageKey) || '0');
+      const remMs = savedUntil - Date.now();
+      return remMs > 0 ? Math.ceil(remMs / 1000) : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const demoReplyTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  const demoNameIdxRef = useRef<number>(Math.floor(Date.now() / 1000) % DEMO_MEMBER_NAMES.length);
+  const demoReplyIdxRef = useRef<number>(0);
+
+  // Sync cooldown when user changes & tick countdown every second
+  useEffect(() => {
+    const syncRemaining = () => {
+      try {
+        const savedUntil = Number(window.localStorage.getItem(cooldownStorageKey) || '0');
+        const remMs = savedUntil - Date.now();
+        if (remMs > 0) {
+          setCooldownRemainingSec(Math.ceil(remMs / 1000));
+        } else {
+          setCooldownRemainingSec(0);
+          if (savedUntil > 0) {
+            window.localStorage.removeItem(cooldownStorageKey);
+          }
+        }
+      } catch {
+        setCooldownRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
+      }
+    };
+
+    syncRemaining();
+    const interval = setInterval(syncRemaining, 1000);
+    return () => clearInterval(interval);
+  }, [cooldownStorageKey]);
+
+  const formatCooldownTimer = (totalSec: number): string => {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+
+  const userRefCode = (currentUser?.referralCode || '').trim();
+  const userPresetReferralBody = userRefCode
+    ? `hey my refer code is ${userRefCode}. Please sell fast`
+    : 'hey my refer code is. Please sell fast';
+
+  // Persist rolling 2-hour demo chat history to localStorage on every update
+  useEffect(() => {
+    if (!DEMO_CHAT_ENABLED || demoFeedMessages.length === 0) return;
+    persistTwoHourDemoHistory(demoFeedMessages);
+  }, [demoFeedMessages]);
+
+  // Refresh/catch-up 2-hour history whenever chat opens or browser tab returns to foreground
+  useEffect(() => {
+    if (!DEMO_CHAT_ENABLED) return;
+    if (isOpen) {
+      setDemoFeedMessages(hydrateTwoHourDemoHistory(DEMO_AGENT_NAME));
+    }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setDemoFeedMessages(hydrateTwoHourDemoHistory(DEMO_AGENT_NAME));
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [isOpen]);
+
+  // Keep RAZY PAY Agent Support demo ALWAYS ON (runs continuously even when minimized/closed)
+  useEffect(() => {
+    if (!DEMO_CHAT_ENABLED) return;
+
+    let cycleTimer: ReturnType<typeof setTimeout> | null = null;
+    let typingStartTimer: ReturnType<typeof setTimeout> | null = null;
+    let agentReplyTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const scheduleNextDemoExchange = () => {
+      const delayMs = 8000 + Math.floor(Math.random() * 5000); // 8s - 13s continuous live flow
+      cycleTimer = setTimeout(() => {
+        if (cancelled) return;
+        const memberName = DEMO_MEMBER_NAMES[demoNameIdxRef.current % DEMO_MEMBER_NAMES.length];
+        demoNameIdxRef.current += 1;
+        const demoCode = generateDemoReferCode();
+
+        const memberMsg: ChatMessage = {
+          id: `demo_usr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          conversationId: 'demo_chat',
+          senderRole: 'customer',
+          senderName: memberName,
+          body: `hey my refer code is ${demoCode}. Please sell fast`,
+          attachments: [],
+          deliveryStatus: 'read',
+          createdAt: new Date().toISOString(),
+          isDemo: true
+        };
+
+        setDemoFeedMessages((prev) => pruneDemoToTwoHours([...prev, memberMsg]));
+
+        // Show agent typing briefly, then send RAZY PAY Agent Support reply
+        typingStartTimer = setTimeout(() => {
+          if (cancelled) return;
+          if (isOpenRef.current) {
+            setAgentTypingName(DEMO_AGENT_NAME);
+          }
+
+          agentReplyTimer = setTimeout(() => {
+            if (cancelled) return;
+            setAgentTypingName(null);
+            const replyFn = DEMO_AGENT_REPLIES[demoReplyIdxRef.current % DEMO_AGENT_REPLIES.length];
+            demoReplyIdxRef.current += 1;
+
+            const replyMsg: ChatMessage = {
+              id: `demo_agt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              conversationId: 'demo_chat',
+              senderRole: 'agent',
+              senderName: DEMO_AGENT_NAME,
+              body: replyFn(demoCode),
+              attachments: [],
+              deliveryStatus: 'read',
+              createdAt: new Date().toISOString(),
+              isDemo: true
+            };
+
+            setDemoFeedMessages((prev) => pruneDemoToTwoHours([...prev, replyMsg]));
+            scheduleNextDemoExchange();
+          }, 1800 + Math.floor(Math.random() * 1100));
+        }, 700);
+      }, delayMs);
+    };
+
+    scheduleNextDemoExchange();
+
+    return () => {
+      cancelled = true;
+      if (cycleTimer) clearTimeout(cycleTimer);
+      if (typingStartTimer) clearTimeout(typingStartTimer);
+      if (agentReplyTimer) clearTimeout(agentReplyTimer);
+      setAgentTypingName(null);
+    };
+  }, []);
+
+  // Clear pending user reply timers on unmount
+  useEffect(() => {
+    return () => {
+      demoReplyTimersRef.current.forEach((t) => clearTimeout(t));
+      demoReplyTimersRef.current = [];
+    };
+  }, []);
+
+  // User clicks Send for their own preset referral code message -> sends immediately, starts 5-min timer, triggers agent reply
+  const handleSendPresetReferralMessage = () => {
+    if (cooldownRemainingSec > 0) return;
+
+    const cooldownUntil = Date.now() + USER_SEND_COOLDOWN_MS;
+    try {
+      window.localStorage.setItem(cooldownStorageKey, String(cooldownUntil));
+    } catch {
+      // ignore storage errors
+    }
+    setCooldownRemainingSec(Math.ceil(USER_SEND_COOLDOWN_MS / 1000));
+
+    const sentId = `user_ref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const outgoingMsg: ChatMessage = {
+      id: sentId,
+      conversationId: conversation?.id || 'demo_chat',
+      senderRole: 'customer',
+      senderName: currentUser?.fullName || 'You',
+      body: userPresetReferralBody,
+      attachments: [],
+      deliveryStatus: 'delivered',
+      createdAt: new Date().toISOString(),
+      isDemo: false
+    };
+
+    setDemoFeedMessages((prev) => pruneDemoToTwoHours([...prev, outgoingMsg]));
+
+    const t1 = setTimeout(() => {
+      setDemoFeedMessages((prev) =>
+        prev.map((m) => (m.id === sentId ? { ...m, deliveryStatus: 'read' } : m))
+      );
+      setAgentTypingName(DEMO_AGENT_NAME);
+    }, 600);
+
+    const t2 = setTimeout(() => {
+      setAgentTypingName(null);
+      const replyCode = userRefCode || 'your account';
+      const replyFn = DEMO_AGENT_REPLIES[demoReplyIdxRef.current % DEMO_AGENT_REPLIES.length];
+      demoReplyIdxRef.current += 1;
+      const agentReply: ChatMessage = {
+        id: `agent_reply_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        conversationId: conversation?.id || 'demo_chat',
+        senderRole: 'agent',
+        senderName: DEMO_AGENT_NAME,
+        body: replyFn(replyCode),
+        attachments: [],
+        deliveryStatus: 'read',
+        createdAt: new Date().toISOString(),
+        isDemo: false
+      };
+      setDemoFeedMessages((prev) => pruneDemoToTwoHours([...prev, agentReply]));
+    }, 2200);
+
+    demoReplyTimersRef.current.push(t1, t2);
+  };
+
+  // Demo chat mode: shows live demo stream + user's sent referral messages + agent replies
   const renderedMessages = useMemo(() => {
+    if (DEMO_CHAT_ENABLED) {
+      return demoFeedMessages;
+    }
     return messages
       .filter(
         (m) =>
@@ -355,7 +741,7 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
           )
       )
       .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
-  }, [messages]);
+  }, [demoFeedMessages, messages]);
 
   // Auto-scroll to newest message
   useEffect(() => {
@@ -580,7 +966,9 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-400 truncate mt-0.5">
-                      {conversation?.lastMessagePreview || '24/7 Live Support & Help Feed'}
+                      {DEMO_CHAT_ENABLED
+                        ? demoFeedMessages[demoFeedMessages.length - 1]?.body || userPresetReferralBody
+                        : conversation?.lastMessagePreview || '24/7 Live Support & Help Feed'}
                     </p>
                     <p className="text-[10px] text-slate-500 mt-1">
                       {conversation?.status === 'resolved' ? 'Resolved • Reply to reopen' : 'Active 24/7 Support'}
@@ -694,7 +1082,7 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
               </header>
 
               {/* CONNECTION STATUS BANNER */}
-              {connectionState !== 'connected' && (
+              {!DEMO_CHAT_ENABLED && connectionState !== 'connected' && (
                 <div className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 text-amber-200 text-xs font-semibold flex items-center justify-center gap-2 shrink-0">
                   {connectionState === 'offline' ? (
                     <>
@@ -889,7 +1277,36 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
                   </div>
                 )}
 
-                {!CUSTOMER_MESSAGING_ALLOWED ? (
+                {DEMO_CHAT_ENABLED ? (
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex-1 min-w-0 px-4 py-3 rounded-2xl bg-slate-950 border border-slate-800 text-xs sm:text-sm text-slate-200 font-medium truncate select-none">
+                      {userPresetReferralBody}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSendPresetReferralMessage}
+                      disabled={cooldownRemainingSec > 0}
+                      aria-label={
+                        cooldownRemainingSec > 0
+                          ? `Wait ${formatCooldownTimer(cooldownRemainingSec)} before sending again`
+                          : 'Send refer code message'
+                      }
+                      className="px-4 py-3 rounded-2xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-300 text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-lg shadow-blue-600/25 disabled:shadow-none transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 active:scale-95 tabular-nums"
+                    >
+                      {cooldownRemainingSec > 0 ? (
+                        <>
+                          <Clock className="w-4 h-4 text-amber-400" />
+                          <span>{formatCooldownTimer(cooldownRemainingSec)}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Send className="w-4 h-4" />
+                          <span>Send</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                ) : !CUSTOMER_MESSAGING_ALLOWED ? (
                   <div className="flex items-center justify-center gap-2 px-4 py-3.5 rounded-2xl bg-slate-950 border border-slate-800 text-slate-400 text-xs sm:text-sm font-semibold select-none">
                     <Lock className="w-4 h-4 text-slate-500 shrink-0" />
                     <span>Not allowed to message now</span>
