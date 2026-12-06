@@ -42,10 +42,12 @@ import {
   Check,
   Copy,
   Download,
-  AlertCircle
+  AlertCircle,
+  Headphones
 } from 'lucide-react';
 import { rushApi } from '../../utils/rushApi';
 import { api } from '../../utils/api';
+import { AdminLiveChatConsole } from './AdminLiveChatConsole';
 import {
   syncAllUserDataToFirestore,
   syncNoticeToFirestore,
@@ -84,6 +86,7 @@ type AdminTab =
   | 'notifications'
   | 'reports'
   | 'staff'
+  | 'live_chat'
   | 'tickets'
   | 'logs';
 
@@ -147,6 +150,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const [staffAccounts, setStaffAccounts] = useState<AdminAccount[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
+  const [liveChatUnreadCount, setLiveChatUnreadCount] = useState<number>(0);
 
   // Chart Timeframe Selection
   const [chartTimeframe, setChartTimeframe] = useState<'daily' | 'weekly' | 'monthly'>('daily');
@@ -1003,6 +1007,28 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
           >
             <UserCheck className="w-4 h-4 shrink-0" />
             <span>Admin Staff & RBAC</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTab('live_chat');
+              setMobileMenuOpen(false);
+            }}
+            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${
+              activeTab === 'live_chat'
+                ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-600/25 font-semibold'
+                : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/50'
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <Headphones className="w-4 h-4 shrink-0" />
+              <span>Live Agent Chat</span>
+            </div>
+            {liveChatUnreadCount > 0 && (
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-400 text-black">
+                {liveChatUnreadCount}
+              </span>
+            )}
           </button>
 
           <button
@@ -2950,6 +2976,19 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {/* =================================================================
+              TAB 10.5: 24/7 LIVE HUMAN AGENT CHAT CONSOLE
+             ================================================================= */}
+          {activeTab === 'live_chat' && (
+            <div className="animate-in fade-in duration-200">
+              <AdminLiveChatConsole
+                adminToken={adminToken}
+                onUnreadCountChange={setLiveChatUnreadCount}
+                onNotify={showToast}
+              />
             </div>
           )}
 

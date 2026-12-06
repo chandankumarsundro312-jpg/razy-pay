@@ -1,0 +1,107 @@
+{
+  "agents": [
+    {
+      "id": "agent_priya",
+      "name": "RAZY PAY Agent Support",
+      "roleTitle": "Senior Support Specialist",
+      "avatarInitials": "RP",
+      "avatarColor": "#2563eb",
+      "isOnline": true,
+      "lastSeenAt": "2026-12-02T03:55:46.978Z"
+    },
+    {
+      "id": "agent_rohan",
+      "name": "Rohan Verma",
+      "roleTitle": "Payments & Settlement Desk",
+      "avatarInitials": "RV",
+      "avatarColor": "#059669",
+      "isOnline": true,
+      "lastSeenAt": "2026-12-02T03:55:46.978Z"
+    },
+    {
+      "id": "agent_ananya",
+      "name": "Ananya Patel",
+      "roleTitle": "Account Security Desk",
+      "avatarInitials": "AP",
+      "avatarColor": "#4f46e5",
+      "isOnline": true,
+      "lastSeenAt": "2026-12-02T03:55:46.978Z"
+    }
+  ],
+  "supportOnline": true,
+  "conversations": [],
+  "customerKeyToConvId": {
+    "gst:gst_ba5e7ca877eb6221": "conv_3334f370cbe6789c",
+    "gst:gst_293a6103c0468abb": "conv_e0fdd63f592d984c",
+    "gst:gst_e16375625b666d02": "conv_bf3c97463c0c3d8f",
+    "gst:gst_eecba2219dd66104": "conv_dffd7ccfc3121d0f",
+    "usr:usr_ab098697485092eb": "conv_aa661527141785f9",
+    "usr:usr_rush_demo_001": "conv_2ab9ca4dfc5e3cde"
+  },
+  "messagesByConv": {
+    "conv_3334f370cbe6789c": [],
+    "conv_e0fdd63f592d984c": [],
+    "conv_bf3c97463c0c3d8f": [
+      {
+        "id": "msg_32bdd00a3388411e",
+        "conversationId": "conv_bf3c97463c0c3d8f",
+        "senderRole": "customer",
+        "senderName": "Website Visitor",
+        "body": "",
+        "attachments": [
+          {
+            "id": "att_1796184431970_01d6371d5005",
+            "url": "/api/chat/uploads/att_1796184431970_01d6371d5005.png",
+            "name": "screenshot.png",
+            "mimeType": "image/png",
+            "sizeBytes": 68
+          }
+        ],
+        "deliveryStatus": "delivered",
+        "createdAt": "2026-12-02T04:07:12.187Z"
+      }
+    ],
+    "conv_dffd7ccfc3121d0f": [
+      {
+        "id": "msg_26ac33eea2ac9b26",
+        "conversationId": "conv_dffd7ccfc3121d0f",
+        "senderRole": "customer",
+        "senderName": "Website Visitor",
+        "body": "My withdrawal is pending, here is the screenshot",
+        "attachments": [
+          {
+            "id": "att_1796184483341_2966ad6429d1",
+            "url": "/api/chat/uploads/att_1796184483341_2966ad6429d1.png",
+            "name": "screenshot.png",
+            "mimeType": "image/png",
+            "sizeBytes": 68
+          }
+        ],
+        "deliveryStatus": "delivered",
+        "createdAt": "2026-12-02T04:08:03.556Z"
+      },
+      {
+        "id": "msg_2422238331edea88",
+        "conversationId": "conv_dffd7ccfc3121d0f",
+        "senderRole": "agent",
+        "senderName": "RAZY PAY Agent Support",
+        "body": "Hello from Priya! Checking your withdrawal right now.",
+        "attachments": [],
+        "deliveryStatus": "delivered",
+        "createdAt": "2026-12-02T04:08:03.819Z"
+      },
+      {
+        "id": "msg_d4291ae191968c18",
+        "conversationId": "conv_dffd7ccfc3121d0f",
+        "senderRole": "system",
+        "senderName": "Support Desk",
+        "body": "Conversation marked as Resolved by Rohan Verma. Reply anytime to reopen.",
+        "attachments": [],
+        "deliveryStatus": "read",
+        "createdAt": "2026-12-02T04:08:04.090Z"
+      }
+    ],
+    "conv_aa661527141785f9": [],
+    "conv_2ab9ca4dfc5e3cde": []
+  }
+}

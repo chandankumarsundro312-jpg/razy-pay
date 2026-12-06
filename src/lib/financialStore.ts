@@ -70,6 +70,7 @@ export interface RushPayDatabase {
   admins: AdminAccount[];
   auditLogs: AdminAuditLog[];
   sessions: Record<string, { userId: string; createdAt: string; expiresAt: string }>;
+  revokedSessions?: Record<string, number>;
   otps?: Record<string, { codeHash: string; expiresAt: number; attempts: number }>;
   serverCodes: Record<
     string,
@@ -143,7 +144,8 @@ const DEFAULT_CONFIG: RushPayPlatformConfig = {
   maxWithdrawInr: 200000,
   defaultBuyFeePercent: 0.5,
   defaultSellFeePercent: 0.75,
-  referralRewardPaise: 10000, // ₹100
+  referralRewardPaise: 0, // Replaced by 3% of deposit referral bonus
+  referralDepositBonusPercent: 3, // 3% of every approved deposit
   depositUpiId: 'razypy@ptyes',
   merchantName: 'Razy Pay Global Services',
   isMaintenanceMode: false,
@@ -162,7 +164,7 @@ const DEFAULT_RATES: ExchangeRateConfig = {
   sellRate: 0.995,
   buyFeePercent: 0.5,
   sellFeePercent: 0.75,
-  minBuyInr: 100,
+  minBuyInr: 200,
   maxBuyInr: 500000,
   minSellInr: 500,
   maxSellInr: 200000,
@@ -310,29 +312,32 @@ export class FinancialStore {
     serverFirestoreSync.scheduleSync(this.db);
   }
 
-  public async ensureMobileHydratedFromCloud(mobile: string): Promise<boolean> {
+  public async ensureMobileHydratedFromCloud(mobile: string, forceCloudFetch = false): Promise<boolean> {
     const cleanMobile = String(mobile || '').trim().replace(/\D/g, '');
     if (cleanMobile.length < 10) return false;
 
-    await this.waitForInitialCloudHydration(2000);
-    if (this.hasMobile(cleanMobile)) return true;
-    if (!serverFirestoreSync.isEnabled()) return false;
+    await this.waitForInitialCloudHydration(3500);
+    if (!forceCloudFetch && this.hasMobile(cleanMobile)) return true;
+    if (!serverFirestoreSync.isEnabled()) return this.hasMobile(cleanMobile);
 
     const single = await serverFirestoreSync.fetchSingleUserBundleByMobile(cleanMobile);
-    if (!single || (!single.userDoc && !single.credentialDoc)) return false;
+    if (!single || (!single.userDoc && !single.credentialDoc)) return this.hasMobile(cleanMobile);
 
-    const merged = this.mergeCloudBundle({
-      users: single.userDoc ? [single.userDoc] : [],
-      credentials: single.credentialDoc ? [single.credentialDoc] : [],
-      orders: single.orders || [],
-      withdrawals: single.withdrawals || [],
-      ledger: single.ledger || [],
-      referrals: single.referrals || [],
-      notifications: [],
-      auditLogs: [],
-      platformConfig: null,
-      exchangeRates: null
-    });
+    const merged = this.mergeCloudBundle(
+      {
+        users: single.userDoc ? [single.userDoc] : [],
+        credentials: single.credentialDoc ? [single.credentialDoc] : [],
+        orders: single.orders || [],
+        withdrawals: single.withdrawals || [],
+        ledger: single.ledger || [],
+        referrals: single.referrals || [],
+        notifications: [],
+        auditLogs: [],
+        platformConfig: null,
+        exchangeRates: null
+      },
+      forceCloudFetch
+    );
 
     if (merged > 0) {
       this.save(true);
@@ -340,7 +345,7 @@ export class FinancialStore {
     return this.hasMobile(cleanMobile);
   }
 
-  private mergeCloudBundle(bundle: CloudHydrationBundle): number {
+  private mergeCloudBundle(bundle: CloudHydrationBundle, forceCredentialSync = false): number {
     let mergedCount = 0;
 
     const credByUserId = new Map<string, Record<string, any>>();
@@ -468,15 +473,23 @@ export class FinancialStore {
           existing.profile.savedWallets = curWallets;
         }
 
-        if (cloudSalt && cloudPassHash && !existing.passwordHash) {
-          existing.salt = cloudSalt;
-          existing.passwordHash = cloudPassHash;
-          mergedCount++;
+        const cloudCredTs = parseTime(cred?.updatedAt || uDoc.updatedAt);
+        const localCredTs = parseTime(existing.profile.lastLoginAt || existing.profile.createdAt);
+        const cloudCredIsNewer = forceCredentialSync || (cloudCredTs > 0 && cloudCredTs >= localCredTs);
+
+        if (cloudSalt && cloudPassHash && (!existing.passwordHash || cloudCredIsNewer)) {
+          if (existing.salt !== cloudSalt || existing.passwordHash !== cloudPassHash) {
+            existing.salt = cloudSalt;
+            existing.passwordHash = cloudPassHash;
+            mergedCount++;
+          }
         }
-        if (cloudVerifierSalt && cloudVerifierHash && !existing.syncVerifierHash) {
-          existing.syncSalt = cloudVerifierSalt;
-          existing.syncVerifierHash = cloudVerifierHash;
-          mergedCount++;
+        if (cloudVerifierSalt && cloudVerifierHash && (!existing.syncVerifierHash || cloudCredIsNewer)) {
+          if (existing.syncSalt !== cloudVerifierSalt || existing.syncVerifierHash !== cloudVerifierHash) {
+            existing.syncSalt = cloudVerifierSalt;
+            existing.syncVerifierHash = cloudVerifierHash;
+            mergedCount++;
+          }
         }
       }
 
@@ -916,6 +929,7 @@ export class FinancialStore {
       admins: parsed.admins || [],
       auditLogs: parsed.auditLogs || [],
       sessions: parsed.sessions || {},
+      revokedSessions: parsed.revokedSessions || {},
       serverCodes: parsed.serverCodes || {},
       taskClaims: parsed.taskClaims || {},
       orderMilestoneClaims: parsed.orderMilestoneClaims || {},
@@ -951,6 +965,7 @@ export class FinancialStore {
       admins: [],
       auditLogs: [],
       sessions: {},
+      revokedSessions: {},
       serverCodes: {},
       taskClaims: {},
       orderMilestoneClaims: {},
@@ -1069,6 +1084,9 @@ export class FinancialStore {
   private seedDefaults() {
     // Seed default rate & config if missing
     if (!this.db.rates) this.db.rates = DEFAULT_RATES;
+    if ((this.db.rates.minBuyInr ?? 0) < 200) {
+      this.db.rates.minBuyInr = 200;
+    }
     if (!this.db.config) this.db.config = DEFAULT_CONFIG;
     if (!this.db.notifications) this.db.notifications = [];
     if (!this.db.admins) this.db.admins = [];
@@ -1211,6 +1229,8 @@ export class FinancialStore {
     if (this.db.config) {
       this.db.config.depositUpiId = 'razypy@ptyes';
       this.db.config.telegramSupportUrl = 'https://t.me/RAZYPAYCUSTOMER';
+      this.db.config.referralDepositBonusPercent = 3;
+      this.db.config.referralRewardPaise = 0;
       if (!this.db.config.homepageBanner) {
         this.db.config.homepageBanner = 'Instant RP Settlement Active. Safe, Verified, Automated.';
       }
@@ -1290,7 +1310,7 @@ export class FinancialStore {
     };
 
     const wallet: WalletBalances = {
-      availablePaise: 10000, // ₹100.00 new user welcome bonus
+      availablePaise: 3000, // ₹30.00 new user welcome bonus
       inReviewPaise: 0,
       escrowPaise: 0,
       totalDepositedPaise: 0,
@@ -1312,36 +1332,16 @@ export class FinancialStore {
     this.db.mobileIndex[cleanMobile] = userId;
     this.db.referralCodeIndex[userReferralCode] = userId;
 
-    // Credit referral reward if applicable
+    // Record referral binding (3% referral bonus credits automatically on each approved deposit)
     if (referredBy && this.db.users[referredBy]) {
-      const rewardPaise = this.db.config.referralRewardPaise || 10000;
       this.db.referrals.push({
         id: `ref_${Date.now()}`,
         referrerUserId: referredBy,
         referredUserId: userId,
         referredUserMobile: cleanMobile,
-        rewardPaise,
-        status: 'credited',
-        triggerEvent: 'NEW_USER_SIGNUP',
-        createdAt: new Date().toISOString()
-      });
-
-      // Atomically credit referrer wallet ledger
-      const refUser = this.db.users[referredBy];
-      const balBefore = refUser.wallet.availablePaise;
-      refUser.wallet.availablePaise += rewardPaise;
-      refUser.wallet.totalEarnedPaise += rewardPaise;
-      refUser.wallet.updatedAt = new Date().toISOString();
-
-      this.db.ledger.push({
-        id: `led_ref_${Date.now()}`,
-        userId: referredBy,
-        entryType: 'REFERRAL_REWARD',
-        amountPaise: rewardPaise,
-        balanceBeforePaise: balBefore,
-        balanceAfterPaise: refUser.wallet.availablePaise,
-        description: `Referral signup reward from invitee (${cleanMobile.slice(-4)})`,
-        referenceId: `REF-${userId}`,
+        rewardPaise: 0,
+        status: 'pending',
+        triggerEvent: 'REFERRAL_BOUND_AWAITING_DEPOSIT',
         createdAt: new Date().toISOString()
       });
     }
@@ -1500,7 +1500,7 @@ export class FinancialStore {
           this.db.dailyLoginClaims[userId][day.dateKey] = {
             dateKey: day.dateKey,
             userId,
-            rewardPaise: 1000,
+            rewardPaise: Number(day.rewardInr ? day.rewardInr * 100 : 500),
             ordersCompletedOnDay: day.ordersCompleted || 1,
             claimedAt: dl.updatedAt || new Date().toISOString()
           };
@@ -1549,7 +1549,7 @@ export class FinancialStore {
             this.db.taskClaims[userId].dailyClaims![dayKey] = {
               day: Number(d.day),
               date: d.date || '',
-              rewardPaise: (d.rewardInr || 100) * 100,
+              rewardPaise: (d.rewardInr || 30) * 100,
               claimedAt: d.claimedAt || tc.updatedAt || new Date().toISOString()
             };
             mergedCount++;
@@ -1559,7 +1559,7 @@ export class FinancialStore {
         this.db.taskClaims[userId] = {
           taskId: tc.taskId || 'seven_day_10orders_streak',
           userId,
-          rewardPaise: (tc.rewardInr || 700) * 100,
+          rewardPaise: (tc.rewardInr || 210) * 100,
           claimedAt: tc.claimedAt || tc.updatedAt || new Date().toISOString(),
           streakDates: Array.isArray(tc.days) ? tc.days.map((d: any) => d.date).filter(Boolean) : [],
           isFullLumpSum: true
@@ -1693,8 +1693,11 @@ export class FinancialStore {
       }
 
       const restoredId = String(backupUser.profile?.id || backupUser.id);
-      const salt = crypto.randomBytes(16).toString('hex');
-      const passwordHash = hashSecret(params.password, salt);
+      const hasValidServerCreds = Boolean(
+        fsServerSalt && fsServerHash && verifyHashSecret(params.password, fsServerSalt, fsServerHash)
+      );
+      const salt = hasValidServerCreds ? String(fsServerSalt) : crypto.randomBytes(16).toString('hex');
+      const passwordHash = hasValidServerCreds ? String(fsServerHash) : hashSecret(params.password, salt);
       const verifier = computeSyncVerifier(params.password, fsSalt);
       const rawRestoredRef = String(backupUser.profile?.referralCode || backupUser.referralCode || '').trim().toUpperCase();
       const restoredRefCode =
@@ -1786,7 +1789,7 @@ export class FinancialStore {
     };
 
     const wallet: WalletBalances = {
-      availablePaise: 10000, // ₹100.00 new user welcome bonus
+      availablePaise: 3000, // ₹30.00 new user welcome bonus
       inReviewPaise: 0,
       escrowPaise: 0,
       totalDepositedPaise: 0,
@@ -1815,39 +1818,20 @@ export class FinancialStore {
       amountPaise: wallet.availablePaise,
       balanceBeforePaise: 0,
       balanceAfterPaise: wallet.availablePaise,
-      description: 'New user welcome bonus credited (₹100.00)',
+      description: 'New user welcome bonus credited (₹30.00)',
       referenceId: `WELCOME-${newUserId}`,
       createdAt: profile.createdAt
     });
 
     if (referredBy && this.db.users[referredBy]) {
-      const rewardPaise = this.db.config.referralRewardPaise || 10000;
       this.db.referrals.push({
         id: `ref_${Date.now()}`,
         referrerUserId: referredBy,
         referredUserId: newUserId,
         referredUserMobile: cleanMobile,
-        rewardPaise,
-        status: 'credited',
-        triggerEvent: 'NEW_USER_SIGNUP',
-        createdAt: new Date().toISOString()
-      });
-
-      const refUser = this.db.users[referredBy];
-      const balBefore = refUser.wallet.availablePaise;
-      refUser.wallet.availablePaise += rewardPaise;
-      refUser.wallet.totalEarnedPaise += rewardPaise;
-      refUser.wallet.updatedAt = new Date().toISOString();
-
-      this.db.ledger.push({
-        id: `led_ref_${Date.now()}`,
-        userId: referredBy,
-        entryType: 'REFERRAL_REWARD',
-        amountPaise: rewardPaise,
-        balanceBeforePaise: balBefore,
-        balanceAfterPaise: refUser.wallet.availablePaise,
-        description: `Referral signup reward from invitee (${cleanMobile.slice(-4)})`,
-        referenceId: `REF-${newUserId}`,
+        rewardPaise: 0,
+        status: 'pending',
+        triggerEvent: 'REFERRAL_BOUND_AWAITING_DEPOSIT',
         createdAt: new Date().toISOString()
       });
     }
@@ -1984,16 +1968,158 @@ export class FinancialStore {
     this.save();
   }
 
+  private signUserSessionPayload(payloadB64: string, user: StoredUser, keyMode: 'sv' | 'pw' = 'pw'): string {
+    const keyMaterial =
+      keyMode === 'sv' && user.syncVerifierHash && user.syncSalt
+        ? `sv:${user.syncVerifierHash}:${user.syncSalt}`
+        : `${user.passwordHash || ''}:${user.salt || ''}`;
+    return crypto.createHmac('sha256', keyMaterial).update(payloadB64).digest('base64url');
+  }
+
+  private parseSignedSessionToken(
+    token: string
+  ): {
+    uid: string;
+    mob: string;
+    iat: number;
+    exp: number;
+    jti: string;
+    k: 'sv' | 'pw';
+    payloadB64: string;
+    sig: string;
+  } | null {
+    if (!token || !token.startsWith('rps2.')) return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [, payloadB64, sig] = parts;
+    if (!payloadB64 || !sig) return null;
+    try {
+      const raw = Buffer.from(payloadB64, 'base64url').toString('utf8');
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        typeof parsed.uid !== 'string' ||
+        typeof parsed.exp !== 'number' ||
+        typeof parsed.jti !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        uid: parsed.uid,
+        mob: typeof parsed.mob === 'string' ? parsed.mob : '',
+        iat: typeof parsed.iat === 'number' ? parsed.iat : 0,
+        exp: parsed.exp,
+        jti: parsed.jti,
+        k: parsed.k === 'sv' ? 'sv' : 'pw',
+        payloadB64,
+        sig
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private verifySignedTokenAgainstUser(
+    parsed: { payloadB64: string; sig: string; exp: number; jti: string; k: 'sv' | 'pw' },
+    user: StoredUser
+  ): boolean {
+    if (!user) return false;
+    if (parsed.exp <= Math.floor(Date.now() / 1000)) return false;
+    if (this.db.revokedSessions && this.db.revokedSessions[parsed.jti]) return false;
+
+    if (parsed.k === 'sv') {
+      if (!user.syncVerifierHash || !user.syncSalt) return false;
+    } else {
+      if (!user.passwordHash || !user.salt) return false;
+    }
+
+    const expectedSig = this.signUserSessionPayload(parsed.payloadB64, user, parsed.k);
+    const sigBuf = Buffer.from(parsed.sig, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length) return false;
+    return crypto.timingSafeEqual(sigBuf, expBuf);
+  }
+
+  public shouldRefreshSessionToken(token: string, user: StoredUser): boolean {
+    if (!token || !user) return false;
+    if (!token.startsWith('rps2.')) return true;
+    const parsed = this.parseSignedSessionToken(token);
+    if (!parsed) return true;
+    // Upgrade older 'pw'-only tokens to 'sv' once syncVerifier is available
+    if (parsed.k !== 'sv' && user.syncVerifierHash && user.syncSalt) return true;
+    // Sliding 90-day renewal: refresh token if issued more than 7 days ago
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (parsed.iat > 0 && nowSec - parsed.iat >= 86400 * 7) return true;
+    // Or if less than 75 days remain
+    if (parsed.exp - nowSec <= 86400 * 75) return true;
+    return false;
+  }
+
   public createSession(userId: string): string {
-    const token = `rps_${crypto.randomBytes(32).toString('hex')}`;
-    const expiresAt = new Date(Date.now() + 86400000 * 7).toISOString(); // 7 days
-    this.db.sessions[token] = { userId, createdAt: new Date().toISOString(), expiresAt };
+    const SESSION_TTL_DAYS = 90;
+    const nowMs = Date.now();
+    const expiresAtMs = nowMs + 86400000 * SESSION_TTL_DAYS;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    const user = this.db.users[userId];
+
+    let token: string;
+    const canUseSv = Boolean(user && user.syncVerifierHash && user.syncSalt);
+    const canUsePw = Boolean(user && user.passwordHash && user.salt);
+
+    if (user && (canUseSv || canUsePw)) {
+      const keyMode: 'sv' | 'pw' = canUseSv ? 'sv' : 'pw';
+      const jti = crypto.randomBytes(12).toString('hex');
+      const payload = {
+        uid: userId,
+        mob: String(user.profile.mobile || '').replace(/\D/g, ''),
+        iat: Math.floor(nowMs / 1000),
+        exp: Math.floor(expiresAtMs / 1000),
+        jti,
+        k: keyMode
+      };
+      const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+      const sig = this.signUserSessionPayload(payloadB64, user, keyMode);
+      token = `rps2.${payloadB64}.${sig}`;
+    } else {
+      token = `rps_${crypto.randomBytes(32).toString('hex')}`;
+    }
+
+    this.db.sessions[token] = { userId, createdAt: new Date(nowMs).toISOString(), expiresAt };
     this.save();
     return token;
   }
 
   public validateSession(token: string): StoredUser | null {
     if (!token) return null;
+
+    // 1. Check signed persistent token first
+    const parsed = this.parseSignedSessionToken(token);
+    if (parsed) {
+      if (this.db.revokedSessions && this.db.revokedSessions[parsed.jti]) {
+        return null;
+      }
+      const user =
+        this.db.users[parsed.uid] ||
+        (parsed.mob && this.db.mobileIndex[parsed.mob]
+          ? this.db.users[this.db.mobileIndex[parsed.mob]]
+          : undefined);
+      if (!user) return null;
+      if (user.profile.accountStatus === 'locked' || user.profile.accountStatus === 'suspended') {
+        return null;
+      }
+      if (!this.verifySignedTokenAgainstUser(parsed, user)) return null;
+
+      if (!this.db.sessions[token]) {
+        this.db.sessions[token] = {
+          userId: user.profile.id,
+          createdAt: new Date(parsed.iat * 1000 || Date.now()).toISOString(),
+          expiresAt: new Date(parsed.exp * 1000).toISOString()
+        };
+      }
+      return user;
+    }
+
+    // 2. Fallback for legacy opaque rps_ session tokens
     const session = this.db.sessions[token];
     if (!session) return null;
     if (new Date(session.expiresAt).getTime() < Date.now()) {
@@ -2001,12 +2127,60 @@ export class FinancialStore {
       this.save();
       return null;
     }
-    return this.db.users[session.userId] || null;
+    const legacyUser = this.db.users[session.userId] || null;
+    if (!legacyUser || legacyUser.profile.accountStatus === 'locked' || legacyUser.profile.accountStatus === 'suspended') {
+      return null;
+    }
+    return legacyUser;
+  }
+
+  public async validateSessionAsync(token: string): Promise<StoredUser | null> {
+    if (!token) return null;
+
+    // Fast path: in-memory validation
+    const immediate = this.validateSession(token);
+    if (immediate) return immediate;
+
+    // Cold-start / multi-instance recovery: force fresh Firestore fetch if signed token failed local verification
+    const parsed = this.parseSignedSessionToken(token);
+    if (parsed) {
+      if (parsed.exp <= Math.floor(Date.now() / 1000)) return null;
+      if (this.db.revokedSessions && this.db.revokedSessions[parsed.jti]) return null;
+
+      if (parsed.mob) {
+        await this.ensureMobileHydratedFromCloud(parsed.mob, true).catch(() => {});
+      } else {
+        await this.waitForInitialCloudHydration(3500).catch(() => {});
+      }
+      return this.validateSession(token);
+    }
+
+    // Legacy token cold-start wait
+    await this.waitForInitialCloudHydration(3500).catch(() => {});
+    return this.validateSession(token);
   }
 
   public logoutSession(token: string): void {
-    if (token && this.db.sessions[token]) {
+    if (!token) return;
+    let changed = false;
+
+    const parsed = this.parseSignedSessionToken(token);
+    if (parsed?.jti) {
+      if (!this.db.revokedSessions) this.db.revokedSessions = {};
+      this.db.revokedSessions[parsed.jti] = Date.now();
+      // Keep revoked list bounded (prune entries older than 95 days)
+      const cutoff = Date.now() - 86400000 * 95;
+      for (const [jtiKey, ts] of Object.entries(this.db.revokedSessions)) {
+        if (ts < cutoff) delete this.db.revokedSessions[jtiKey];
+      }
+      changed = true;
+    }
+
+    if (this.db.sessions[token]) {
       delete this.db.sessions[token];
+      changed = true;
+    }
+    if (changed) {
       this.save();
     }
   }
@@ -2139,9 +2313,9 @@ export class FinancialStore {
 
     const refUser = this.db.users[referrerId];
     const nowIso = new Date().toISOString();
-    const rewardPaise = this.db.config.referralRewardPaise || 10000;
+    const rewardPaise = 0;
 
-    // Bind referrer permanently (cannot be changed or re-applied)
+    // Bind referrer permanently (cannot be changed or re-applied; 3% bonus credits on approved deposits)
     user.profile.referredBy = referrerId;
 
     this.db.referrals.push({
@@ -2150,26 +2324,8 @@ export class FinancialStore {
       referredUserId: userId,
       referredUserMobile: user.profile.mobile,
       rewardPaise,
-      status: 'credited',
-      triggerEvent: 'MANUAL_REFERRAL_CODE',
-      createdAt: nowIso
-    });
-
-    // Credit referrer wallet & ledger atomically
-    const balBefore = refUser.wallet.availablePaise;
-    refUser.wallet.availablePaise += rewardPaise;
-    refUser.wallet.totalEarnedPaise += rewardPaise;
-    refUser.wallet.updatedAt = nowIso;
-
-    this.db.ledger.push({
-      id: `led_ref_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-      userId: referrerId,
-      entryType: 'REFERRAL_REWARD',
-      amountPaise: rewardPaise,
-      balanceBeforePaise: balBefore,
-      balanceAfterPaise: refUser.wallet.availablePaise,
-      description: `Referral reward from ${user.profile.fullName || 'invitee'} (${(user.profile.mobile || '').slice(-4)})`,
-      referenceId: `REF-${userId}`,
+      status: 'pending',
+      triggerEvent: 'REFERRAL_BOUND_AWAITING_DEPOSIT',
       createdAt: nowIso
     });
 
@@ -2210,16 +2366,7 @@ export class FinancialStore {
       user.profile.bankAccount = params.bankAccount;
     }
     if (Array.isArray(params.savedWallets)) {
-      const existingWallets = Array.isArray(user.profile.savedWallets) ? user.profile.savedWallets : [];
       if (!params.deleteWalletId && params.savedWallets.length > 1) {
-        throw new Error('Only 1 wallet can be added at a time. Remove your existing wallet first.');
-      }
-      if (
-        !params.deleteWalletId &&
-        existingWallets.length >= 1 &&
-        params.savedWallets.length >= existingWallets.length &&
-        params.savedWallets.some((w) => !existingWallets.some((ew) => ew.id === String(w.id)))
-      ) {
         throw new Error('Only 1 wallet can be added at a time. Remove your existing wallet first.');
       }
       user.profile.savedWallets = params.savedWallets.map((w) => ({
@@ -2228,6 +2375,7 @@ export class FinancialStore {
         title: String(w.title || (w.type === 'bank' ? 'Bank Account' : 'UPI Wallet')),
         accountIdentifier: String(w.accountIdentifier || '').trim(),
         holderName: String(w.holderName || user.profile.fullName).trim(),
+        mobileNumber: w.mobileNumber ? String(w.mobileNumber).replace(/\D/g, '').slice(0, 10) : undefined,
         provider: w.provider,
         bankName: w.bankName,
         ifsc: w.ifsc,
@@ -2480,8 +2628,72 @@ export class FinancialStore {
       details: `Credited ${units} RP (₹${(creditPaise / 100).toFixed(2)}, +₹${(commissionPaise / 100).toFixed(2)} commission) | UTR: ${order.utrNumber || 'N/A'}`
     });
 
+    // Credit 3% deposit referral bonus to referrer (idempotent per order)
+    this.creditReferralDepositBonus(user, order, nowIso);
+
     this.save();
     return order;
+  }
+
+  private creditReferralDepositBonus(depositor: StoredUser, order: BuyOrder, nowIso: string): void {
+    const referrerId = depositor.profile.referredBy;
+    if (!referrerId || referrerId === depositor.profile.id) return;
+    const refUser = this.db.users[referrerId];
+    if (!refUser) return;
+
+    const bonusPercent = Number(this.db.config?.referralDepositBonusPercent ?? 3);
+    const rewardPaise = Math.round((Number(order.inrAmountPaise) || 0) * (bonusPercent / 100));
+    if (rewardPaise <= 0) return;
+
+    const refLedgerId = `REF-DEP-${order.id}`;
+    const alreadyCredited = (this.db.ledger || []).some(
+      (l) => l.entryType === 'REFERRAL_REWARD' && l.referenceId === refLedgerId
+    );
+    if (alreadyCredited) return;
+
+    const balBefore = refUser.wallet.availablePaise;
+    refUser.wallet.availablePaise += rewardPaise;
+    refUser.wallet.totalEarnedPaise += rewardPaise;
+    refUser.wallet.updatedAt = nowIso;
+
+    const existingPending = (this.db.referrals || []).find(
+      (r) =>
+        r.referrerUserId === referrerId &&
+        r.referredUserId === depositor.profile.id &&
+        r.status === 'pending' &&
+        (r.rewardPaise || 0) === 0
+    );
+
+    if (existingPending) {
+      existingPending.rewardPaise = rewardPaise;
+      existingPending.status = 'credited';
+      existingPending.triggerEvent = `DEPOSIT_${bonusPercent}PCT:${order.id}`;
+      existingPending.createdAt = nowIso;
+    } else {
+      this.db.referrals.push({
+        id: `ref_dep_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        referrerUserId: referrerId,
+        referredUserId: depositor.profile.id,
+        referredUserMobile: depositor.profile.mobile,
+        rewardPaise,
+        status: 'credited',
+        triggerEvent: `DEPOSIT_${bonusPercent}PCT:${order.id}`,
+        createdAt: nowIso
+      });
+    }
+
+    this.db.ledger.unshift({
+      id: `led_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: referrerId,
+      relatedOrderId: order.id,
+      entryType: 'REFERRAL_REWARD',
+      amountPaise: rewardPaise,
+      balanceBeforePaise: balBefore,
+      balanceAfterPaise: refUser.wallet.availablePaise,
+      description: `${bonusPercent}% Referral deposit bonus from ${depositor.profile.fullName || 'invitee'} (₹${(order.inrAmountPaise / 100).toLocaleString('en-IN')} deposit)`,
+      referenceId: refLedgerId,
+      createdAt: nowIso
+    });
   }
 
   // --- 1ST DEPOSIT REWARD (₹150 BONUS) ---
@@ -2736,8 +2948,15 @@ export class FinancialStore {
     }
 
     const grossAmountPaise = Math.round(Number(params.amountInr) * 100);
+    const maxWithdrawInr = Number(this.db.config?.maxWithdrawInr || 200000);
+    const maxWithdrawPaise = Math.round(maxWithdrawInr * 100);
     if (!Number.isFinite(grossAmountPaise) || grossAmountPaise < 20000) {
       throw new Error('Minimum withdrawal amount is ₹200.');
+    }
+    if (grossAmountPaise > maxWithdrawPaise) {
+      throw new Error(
+        `Maximum withdrawal limit is ₹${maxWithdrawInr.toLocaleString('en-IN')}.`
+      );
     }
     if (grossAmountPaise > user.wallet.availablePaise) {
       throw new Error(
@@ -2983,13 +3202,13 @@ export class FinancialStore {
     return req;
   }
 
-  // --- 7-DAY DAILY 10 ORDERS TASK REWARD SYSTEM (₹100/DAY CLAIMABLE PER DAY = ₹700 TOTAL) ---
+  // --- 7-DAY DAILY 10 ORDERS TASK REWARD SYSTEM (₹30/DAY CLAIMABLE PER DAY = ₹210 TOTAL) ---
   public getUserTaskProgress(userId: string): TaskProgressStatus {
     const REQUIRED_ORDERS_PER_DAY = 10;
     const REQUIRED_DAYS = 7;
-    const DAILY_REWARD_INR = 100;
-    const REWARD_INR = 700;
-    const REWARD_PAISE = 70000;
+    const DAILY_REWARD_INR = 30;
+    const REWARD_INR = 210;
+    const REWARD_PAISE = 21000;
     const TASK_ID = 'seven_day_10orders_streak';
 
     const dailyOrdersMap = new Map<string, number>();
@@ -3215,12 +3434,12 @@ export class FinancialStore {
     }
 
     if (targetDay.claimed || progress.isClaimed) {
-      throw new Error(`Day ${day} Reward (₹100) has already been claimed.`);
+      throw new Error(`Day ${day} Reward (₹30) has already been claimed.`);
     }
 
     if (!targetDay.completed || !targetDay.canClaim) {
       throw new Error(
-        `Complete 10 verified Buy RP orders for Day ${day} (${targetDay.ordersCompleted}/10 completed) before claiming ₹100.`
+        `Complete 10 verified Buy RP orders for Day ${day} (${targetDay.ordersCompleted}/10 completed) before claiming ₹30.`
       );
     }
 
@@ -3236,7 +3455,7 @@ export class FinancialStore {
       throw new Error(`Task reward for ${claimDate} has already been claimed.`);
     }
 
-    const rewardPaise = 10000; // ₹100.00 per completed day
+    const rewardPaise = 3000; // ₹30.00 per completed day
     const nowIso = new Date().toISOString();
     const balBefore = user.wallet.availablePaise;
     user.wallet.availablePaise += rewardPaise;
@@ -3253,7 +3472,7 @@ export class FinancialStore {
     };
 
     const totalClaimedPaise = Object.values(updatedDailyClaims).reduce(
-      (sum, entry) => sum + (entry.rewardPaise || 10000),
+      (sum, entry) => sum + (entry.rewardPaise || 3000),
       0
     );
     const claimedDates = Object.values(updatedDailyClaims)
@@ -3277,18 +3496,18 @@ export class FinancialStore {
       amountPaise: rewardPaise,
       balanceBeforePaise: balBefore,
       balanceAfterPaise: user.wallet.availablePaise,
-      description: `Day ${day} Task Reward — 10 Buy RP Orders Completed (₹100)`,
+      description: `Day ${day} Task Reward — 10 Buy RP Orders Completed (₹30)`,
       referenceId: `TASK-DAY${day}-${claimDate}`,
       createdAt: nowIso
     });
 
     this.addAuditLog({
       adminName: 'System Task Engine',
-      action: `Day ${day} Task Reward ₹100 claimed by ${user.profile.fullName}`,
+      action: `Day ${day} Task Reward ₹30 claimed by ${user.profile.fullName}`,
       category: 'wallets',
       targetId: userId,
       targetName: user.profile.fullName,
-      details: `Validated Day ${day} (${claimDate}) with >=10 verified Buy RP orders. Credited ₹100.00 to available wallet.`
+      details: `Validated Day ${day} (${claimDate}) with >=10 verified Buy RP orders. Credited ₹30.00 to available wallet.`
     });
 
     this.save();
@@ -3315,7 +3534,7 @@ export class FinancialStore {
 
     const progress = this.getUserTaskProgress(userId);
     if (progress.isClaimed) {
-      throw new Error('7-Day Task Reward (₹700) has already been claimed.');
+      throw new Error('7-Day Task Reward (₹210) has already been claimed.');
     }
 
     const claimableDays = progress.days.filter((d) => d.canClaim);
@@ -3325,7 +3544,7 @@ export class FinancialStore {
       );
     }
 
-    const rewardPaise = claimableDays.length * 10000;
+    const rewardPaise = claimableDays.length * 3000;
     const nowIso = new Date().toISOString();
     const balBefore = user.wallet.availablePaise;
     user.wallet.availablePaise += rewardPaise;
@@ -3337,13 +3556,13 @@ export class FinancialStore {
       updatedDailyClaims[String(d.day)] = {
         day: d.day,
         date: d.date || toIstDateKey(new Date()),
-        rewardPaise: 10000,
+        rewardPaise: 3000,
         claimedAt: nowIso
       };
     }
 
     const totalClaimedPaise = Object.values(updatedDailyClaims).reduce(
-      (sum, entry) => sum + (entry.rewardPaise || 10000),
+      (sum, entry) => sum + (entry.rewardPaise || 3000),
       0
     );
 
@@ -3364,7 +3583,7 @@ export class FinancialStore {
       amountPaise: rewardPaise,
       balanceBeforePaise: balBefore,
       balanceAfterPaise: user.wallet.availablePaise,
-      description: `7-Day Daily 10 Buy RP Orders Task Reward (₹${Math.round(rewardPaise / 100)} — ₹100/day)`,
+      description: `7-Day Daily 10 Buy RP Orders Task Reward (₹${Math.round(rewardPaise / 100)} — ₹30/day)`,
       referenceId: `TASK-7DAY-${Date.now().toString().slice(-6)}`,
       createdAt: nowIso
     });
@@ -3375,7 +3594,7 @@ export class FinancialStore {
       category: 'wallets',
       targetId: userId,
       targetName: user.profile.fullName,
-      details: `Validated ${claimableDays.length} unclaimed completed days of >=10 Buy RP orders/day (₹100/day). Credited ₹${(rewardPaise / 100).toFixed(2)} to available wallet.`
+      details: `Validated ${claimableDays.length} unclaimed completed days of >=10 Buy RP orders/day (₹30/day). Credited ₹${(rewardPaise / 100).toFixed(2)} to available wallet.`
     });
 
     this.save();
@@ -3572,7 +3791,7 @@ export class FinancialStore {
   }
 
   public getUserDailyLoginStatus(userId: string): DailyLoginStatus {
-    const DAILY_REWARD_INR = 10;
+    const DAILY_REWARD_INR = 5;
     const REQUIRED_ORDERS_PER_DAY = 1;
     const MONTH_NAMES = [
       'January',
@@ -3726,14 +3945,14 @@ export class FinancialStore {
       );
 
     if (alreadyClaimed) {
-      throw new Error(`Today's ₹10 Daily Login reward (${todayDateKey}) has already been claimed.`);
+      throw new Error(`Today's ₹5 Daily Login reward (${todayDateKey}) has already been claimed.`);
     }
 
     const completedMap = this.getUserCompletedOrdersByDateIst(userId);
     const todayOrdersCount = completedMap.get(todayDateKey) || 0;
 
-    const rewardPaise = 1000; // ₹10.00
-    const rewardInr = 10;
+    const rewardPaise = 500; // ₹5.00
+    const rewardInr = 5;
     const nowIso = new Date().toISOString();
     const balBefore = user.wallet.availablePaise;
     user.wallet.availablePaise += rewardPaise;
@@ -3755,18 +3974,18 @@ export class FinancialStore {
       amountPaise: rewardPaise,
       balanceBeforePaise: balBefore,
       balanceAfterPaise: user.wallet.availablePaise,
-      description: `Daily Login Reward (${todayDateKey}) — ₹10 for completing ${todayOrdersCount} order(s)`,
+      description: `Daily Login Reward (${todayDateKey}) — ₹5 for completing ${todayOrdersCount} order(s)`,
       referenceId: `DAILY-LOGIN-${todayDateKey}`,
       createdAt: nowIso
     });
 
     this.addAuditLog({
       adminName: 'System Daily Login Engine',
-      action: `Daily Login ₹10 claimed by ${user.profile.fullName}`,
+      action: `Daily Login ₹5 claimed by ${user.profile.fullName}`,
       category: 'wallets',
       targetId: userId,
       targetName: user.profile.fullName,
-      details: `Date: ${todayDateKey} | Completed orders today: ${todayOrdersCount} (>= 1). Credited ₹10.00 to available wallet.`
+      details: `Date: ${todayDateKey} | Completed orders today: ${todayOrdersCount} (>= 1). Credited ₹5.00 to available wallet.`
     });
 
     this.save();
@@ -3896,7 +4115,8 @@ export class FinancialStore {
         };
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    const totalInvites = userReferrals.length;
+    const uniqueInvitedIds = new Set(userReferrals.map((r) => r.referredUserId));
+    const totalInvites = uniqueInvitedIds.size;
     const teamEarnedPaise = userReferrals.reduce((sum, r) => sum + (r.rewardPaise || 0), 0);
 
     const recentOrders = this.db.orders
@@ -3909,10 +4129,10 @@ export class FinancialStore {
 
     const fallbackLedgerDesc = (l: LedgerEntry): string => {
       if (l.description && l.description.trim()) return l.description;
-      if (l.entryType === 'WELCOME_BONUS') return 'New User Welcome Bonus (₹100)';
+      if (l.entryType === 'WELCOME_BONUS') return 'New User Welcome Bonus (₹30)';
       if (l.entryType === 'BUY_CREDIT') return `Buy RP Order ${l.referenceId || l.relatedOrderId || ''} credited`.trim();
       if (l.entryType === 'FIRST_DEPOSIT_REWARD') return '1st Deposit Starter Program Bonus (₹150)';
-      if (l.entryType === 'DAILY_LOGIN_REWARD') return 'Daily Login Reward (₹10)';
+      if (l.entryType === 'DAILY_LOGIN_REWARD') return 'Daily Login Reward (₹5)';
       if (l.entryType === 'TASK_REWARD') return '7-Day Task Milestone Reward';
       if (l.entryType === 'ORDER_MILESTONE_REWARD') return 'Order Completion Milestone Reward';
       if (l.entryType === 'REFERRAL_REWARD') return 'Referral Invite Bonus';
@@ -4398,6 +4618,9 @@ export class FinancialStore {
       targetName: user.profile.fullName,
       details: `Credited ${units} RP (₹${(creditPaise / 100).toFixed(2)}, +₹${(commissionPaise / 100).toFixed(2)} commission) | UTR: ${order.utrNumber || order.paymentReference || 'N/A'}`
     });
+
+    // Credit 3% deposit referral bonus to referrer (idempotent per order)
+    this.creditReferralDepositBonus(user, order, order.approvedAt || new Date().toISOString());
 
     this.save();
     return order;

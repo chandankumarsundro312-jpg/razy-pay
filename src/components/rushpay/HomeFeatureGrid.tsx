@@ -41,9 +41,9 @@ const DEFAULT_TASK_PROGRESS: TaskProgressStatus = {
   requiredOrdersPerDay: 10,
   requiredRpPerDay: 10,
   requiredDays: 7,
-  dailyRewardInr: 100,
-  rewardInr: 700,
-  rewardPaise: 70000,
+  dailyRewardInr: 30,
+  rewardInr: 210,
+  rewardPaise: 21000,
   completedDays: 0,
   consecutiveStreak: 0,
   isCompleted: false,
@@ -58,7 +58,7 @@ const DEFAULT_TASK_PROGRESS: TaskProgressStatus = {
     rpPurchased: 0,
     claimed: false,
     canClaim: false,
-    rewardInr: 100
+    rewardInr: 30
   }))
 };
 
@@ -117,7 +117,7 @@ function buildDefaultDailyLogin(): DailyLoginStatus {
       isFuture: day > todayDay,
       claimed: false,
       canClaim: false,
-      rewardInr: 10
+      rewardInr: 5
     };
   });
 
@@ -130,7 +130,7 @@ function buildDefaultDailyLogin(): DailyLoginStatus {
     firstDayOfWeek,
     todayDateKey,
     todayDay,
-    dailyRewardInr: 10,
+    dailyRewardInr: 5,
     requiredOrdersPerDay: 1,
     todayOrdersCompleted: 0,
     todayEligible: false,
@@ -247,10 +247,10 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
         setDailyLogin(res.dailyLogin);
         syncDailyLoginToFirestore(userId, res.dailyLogin).catch(() => {});
       }
-      onSuccessMessage(res.message || '🎉 ₹10 Daily Login Reward credited to your wallet balance!');
+      onSuccessMessage(res.message || '🎉 ₹5 Daily Login Reward credited to your wallet balance!');
       onRefreshData();
     } catch (err: any) {
-      onErrorMessage(err?.message || 'Complete at least 1 order today to claim ₹10 Daily Login reward.');
+      onErrorMessage(err?.message || 'Complete at least 1 order today to claim ₹5 Daily Login reward.');
     } finally {
       setIsClaimingDailyLogin(false);
     }
@@ -268,7 +268,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
         setTaskProgress(res.taskProgress);
         syncTaskClaimToFirestore(userId, res.taskProgress).catch(() => {});
       }
-      onSuccessMessage(res.message || `🎉 Day ${day} Reward (₹100) credited to your wallet balance!`);
+      onSuccessMessage(res.message || `🎉 Day ${day} Reward (₹30) credited to your wallet balance!`);
       onRefreshData();
     } catch (err: any) {
       onErrorMessage(err?.message || `Unable to claim Day ${day} reward right now.`);
@@ -300,8 +300,8 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
             }`}
           >
             {claimableTaskDaysCount > 0
-              ? `Claim ₹${claimableTaskDaysCount * (taskProgress.dailyRewardInr || 100)}`
-              : `₹${taskProgress.rewardInr || 700}`}
+              ? `Claim ₹${claimableTaskDaysCount * (taskProgress.dailyRewardInr || 30)}`
+              : `₹${taskProgress.rewardInr || 210}`}
           </span>
           <div className="w-8 h-8 sm:w-12 sm:h-12 rounded-xl sm:rounded-2xl bg-amber-500/15 border border-amber-400/30 text-amber-300 flex items-center justify-center shadow-inner group-hover:scale-105 transition-transform">
             <Gift className="w-4 h-4 sm:w-6 sm:h-6" />
@@ -367,7 +367,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
                 : 'bg-purple-500/25 border-purple-400/30 text-purple-200'
             }`}
           >
-            {dailyLogin.todayClaimed ? '✓ ₹10' : dailyLogin.todayEligible ? 'Claim ₹10' : '₹10/Day'}
+            {dailyLogin.todayClaimed ? `✓ ₹${dailyLogin.dailyRewardInr}` : dailyLogin.todayEligible ? `Claim ₹${dailyLogin.dailyRewardInr}` : `₹${dailyLogin.dailyRewardInr}/Day`}
           </span>
           <div className="w-8 h-8 sm:w-12 sm:h-12 rounded-xl sm:rounded-2xl bg-purple-500/15 border border-purple-400/30 text-purple-300 flex items-center justify-center shadow-inner group-hover:scale-105 transition-transform">
             <CalendarCheck className="w-4 h-4 sm:w-6 sm:h-6" />
@@ -426,7 +426,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
                 {taskProgress.days.map((d) => {
                   const ordersCount = d.ordersCompleted ?? 0;
                   const targetOrders = taskProgress.requiredOrdersPerDay || 10;
-                  const rewardInr = d.rewardInr || taskProgress.dailyRewardInr || 100;
+                  const rewardInr = d.rewardInr || taskProgress.dailyRewardInr || 30;
                   const isDayClaimed = Boolean(d.claimed);
                   const canClaimDay = Boolean((d.canClaim ?? (d.completed && !isDayClaimed)) && !isDayClaimed);
                   const isClaimingThisDay = claimingTaskDay === d.day;
@@ -517,7 +517,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
               <div className="pt-1">
                 <div className="w-full py-3.5 rounded-2xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 border bg-slate-800 border-slate-700 text-emerald-400">
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>All 7 Days (₹{taskProgress.rewardInr || 700}) Claimed</span>
+                  <span>All 7 Days (₹{taskProgress.rewardInr || 210}) Claimed</span>
                 </div>
               </div>
             )}
@@ -705,7 +705,7 @@ export const HomeFeatureGrid: React.FC<HomeFeatureGridProps> = ({
         </div>
       )}
 
-      {/* MODAL 3: MONTHLY DAILY LOGIN CALENDAR (₹10/DAY IF 1 ORDER COMPLETED DAILY) */}
+      {/* MODAL 3: MONTHLY DAILY LOGIN CALENDAR (₹5/DAY IF 1 ORDER COMPLETED DAILY) */}
       {activeModal === 'dailyLogin' && (
         <div className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col animate-in fade-in duration-200">
           <div className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-4 sm:px-6 py-4 flex items-center justify-between shadow-lg">

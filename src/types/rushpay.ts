@@ -11,7 +11,8 @@ export interface RegisteredSettlementWallet {
   title: string;
   accountIdentifier: string;
   holderName: string;
-  provider?: 'phonepe' | 'paytm' | 'navi' | 'gpay' | 'bank';
+  mobileNumber?: string;
+  provider?: 'phonepe' | 'paytm' | 'mobikwik' | 'freecharge' | 'navi' | 'gpay' | 'bank';
   bankName?: string;
   ifsc?: string;
   isDefault?: boolean;
@@ -230,6 +231,7 @@ export interface RushPayPlatformConfig {
   defaultBuyFeePercent: number;
   defaultSellFeePercent: number;
   referralRewardPaise: number;
+  referralDepositBonusPercent?: number;
   depositUpiId: string;
   merchantName: string;
   isMaintenanceMode: boolean;
@@ -239,6 +241,10 @@ export interface RushPayPlatformConfig {
   termsAndConditions?: string;
   privacyPolicy?: string;
   contactAddress?: string;
+  apkDownloadUrl?: string;
+  rebateLevelAPercent?: number;
+  rebateLevelBPercent?: number;
+  rebateLevelCPercent?: number;
 }
 
 export interface NotificationRecord {

@@ -208,6 +208,9 @@ class ServerFirestoreSync {
           this.triggerSync();
         }
       }, QUOTA_COOLDOWN_MS + 1000);
+      if (typeof this.retryTimer.unref === 'function') {
+        this.retryTimer.unref();
+      }
     }
   }
 
@@ -610,6 +613,9 @@ class ServerFirestoreSync {
       this.debounceTimer = null;
       this.triggerSync();
     }, 150);
+    if (typeof this.debounceTimer.unref === 'function') {
+      this.debounceTimer.unref();
+    }
   }
 
   private triggerSync(): Promise<void> {

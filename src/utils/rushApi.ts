@@ -17,28 +17,225 @@ import {
 
 const STORAGE_KEY = 'rps_token';
 const USER_KEY = 'rps_user';
+const DASHBOARD_CACHE_KEY = 'rps_dashboard_cache';
+const COOKIE_TOKEN_KEY = 'rps_tok_bak';
+const COOKIE_MAX_AGE_SEC = 60 * 60 * 24 * 90; // 90 days
+const IDB_NAME = 'razypay_auth_db';
+const IDB_STORE = 'session_kv';
 
-function readRushToken(): string | null {
+// In-memory mirror so rapid calls never fail even if localStorage is temporarily locked
+let memoryToken: string | null = null;
+
+function isInsideIframe(): boolean {
   try {
-    return localStorage.getItem(STORAGE_KEY);
+    return typeof window !== 'undefined' && window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function readCookieValue(name: string): string | null {
+  try {
+    if (typeof document === 'undefined' || !document.cookie) return null;
+    const prefix = `${name}=`;
+    const parts = document.cookie.split(';');
+    for (const rawPart of parts) {
+      const part = rawPart.trim();
+      if (part.startsWith(prefix)) {
+        return decodeURIComponent(part.slice(prefix.length));
+      }
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
+function writeCookieBackup(token: string): void {
+  try {
+    if (typeof document === 'undefined' || !token) return;
+    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    const expires = new Date(Date.now() + COOKIE_MAX_AGE_SEC * 1000).toUTCString();
+    const sameSite = isHttps && isInsideIframe() ? 'SameSite=None' : 'SameSite=Lax';
+    const secureFlag = isHttps ? '; Secure' : '';
+    document.cookie = `${COOKIE_TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE_SEC}; expires=${expires}; ${sameSite}${secureFlag}`;
+  } catch {
+    // ignore cookie errors in restricted contexts
+  }
+}
+
+function clearCookieBackup(): void {
+  try {
+    if (typeof document === 'undefined') return;
+    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    const secureFlag = isHttps ? '; Secure' : '';
+    for (const sameSite of ['SameSite=Lax', 'SameSite=None']) {
+      document.cookie = `${COOKIE_TOKEN_KEY}=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; ${sameSite}${secureFlag}`;
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// Durable IndexedDB backup (persists to SQLite in Android WebView even if localStorage is evicted)
+function openAuthDb(): Promise<IDBDatabase | null> {
+  return new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') return resolve(null);
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbSet(key: string, value: any): Promise<void> {
+  try {
+    const db = await openAuthDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(value, key);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve();
+        };
+      } catch {
+        db.close();
+        resolve();
+      }
+    });
+  } catch {
+    // ignore
+  }
+}
+
+async function idbGet<T>(key: string): Promise<T | null> {
+  try {
+    const db = await openAuthDb();
+    if (!db) return null;
+    return await new Promise<T | null>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => {
+          db.close();
+          resolve((req.result as T) ?? null);
+        };
+        req.onerror = () => {
+          db.close();
+          resolve(null);
+        };
+      } catch {
+        db.close();
+        resolve(null);
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function idbClearAll(): Promise<void> {
+  try {
+    const db = await openAuthDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).clear();
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve();
+        };
+      } catch {
+        db.close();
+        resolve();
+      }
+    });
+  } catch {
+    // ignore
+  }
+}
+
+function readRushToken(): string | null {
+  if (memoryToken) return memoryToken;
+  try {
+    const lsToken = localStorage.getItem(STORAGE_KEY);
+    if (lsToken) {
+      memoryToken = lsToken;
+      return lsToken;
+    }
+    // Recover from cookie backup if Android WebView evicted localStorage
+    const cookieToken = readCookieValue(COOKIE_TOKEN_KEY);
+    if (cookieToken) {
+      memoryToken = cookieToken;
+      try {
+        localStorage.setItem(STORAGE_KEY, cookieToken);
+      } catch {
+        // ignore
+      }
+      return cookieToken;
+    }
+    return null;
+  } catch {
+    const fallback = readCookieValue(COOKIE_TOKEN_KEY);
+    if (fallback) memoryToken = fallback;
+    return fallback;
+  }
+}
+
+function persistTokenOnly(token: string): void {
+  if (!token) return;
+  memoryToken = token;
+  try {
+    localStorage.setItem(STORAGE_KEY, token);
+  } catch {
+    // ignore
+  }
+  writeCookieBackup(token);
+  idbSet(STORAGE_KEY, token).catch(() => {});
+}
+
 function clearRushSessionStorage(): void {
+  memoryToken = null;
   try {
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(USER_KEY);
+    localStorage.removeItem(DASHBOARD_CACHE_KEY);
   } catch (e) {
     console.error(e);
   }
+  clearCookieBackup();
+  idbClearAll().catch(() => {});
 }
 
 async function rushRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = readRushToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
     ...((options.headers as Record<string, string>) || {})
   };
 
@@ -47,9 +244,20 @@ async function rushRequest<T>(path: string, options: RequestInit = {}): Promise<
   }
 
   const response = await fetch(path, {
+    credentials: 'include',
     ...options,
     headers
   });
+
+  // Seamlessly apply sliding token renewals or cookie-recovered tokens from server
+  try {
+    const serverRefreshedToken = response.headers.get('X-Refreshed-Token');
+    if (serverRefreshedToken && serverRefreshedToken.trim().length > 10) {
+      persistTokenOnly(serverRefreshedToken.trim());
+    }
+  } catch {
+    // ignore header read issues
+  }
 
   let data: any = {};
   let rawText = '';
@@ -61,11 +269,6 @@ async function rushRequest<T>(path: string, options: RequestInit = {}): Promise<
   }
 
   if (!response.ok) {
-    if (response.status === 401) {
-      // Token expired or invalid on server - auto purge local session
-      clearRushSessionStorage();
-    }
-
     // Check all possible error shapes
     const errorMsg =
       data.error ||
@@ -74,10 +277,13 @@ async function rushRequest<T>(path: string, options: RequestInit = {}): Promise<
       (response.status === 404
         ? 'API endpoint not reachable. Please verify server routing.'
         : response.status === 500
-        ? (data.error || 'Server error processing registration. Please try again.')
+        ? (data.error || 'Server error processing request. Please try again.')
         : `Request failed with status ${response.status}`);
 
-    throw new Error(errorMsg);
+    const err = new Error(errorMsg) as Error & { status?: number; errorCode?: string };
+    err.status = response.status;
+    err.errorCode = typeof data.errorCode === 'string' ? data.errorCode : undefined;
+    throw err;
   }
   return data as T;
 }
@@ -85,11 +291,13 @@ async function rushRequest<T>(path: string, options: RequestInit = {}): Promise<
 async function rushAdminRequest<T>(path: string, adminToken: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
     Authorization: `Bearer ${adminToken}`,
     ...((options.headers as Record<string, string>) || {})
   };
 
   const res = await fetch(path, {
+    credentials: 'include',
     ...options,
     headers
   });
@@ -112,13 +320,91 @@ export const rushApi = {
     return readRushToken();
   },
 
+  persistToken(token: string) {
+    persistTokenOnly(token);
+  },
+
   setSession(token: string, user: UserProfile) {
+    memoryToken = token;
     try {
       localStorage.setItem(STORAGE_KEY, token);
       localStorage.setItem(USER_KEY, JSON.stringify(user));
     } catch (e) {
       console.error(e);
     }
+    writeCookieBackup(token);
+    idbSet(STORAGE_KEY, token).catch(() => {});
+    idbSet(USER_KEY, user).catch(() => {});
+  },
+
+  setCachedDashboard(dashboard: any) {
+    if (!dashboard || !dashboard.profile) return;
+    try {
+      // Keep cached dashboard compact so it never hits storage quota
+      const compact = {
+        ...dashboard,
+        recentOrders: Array.isArray(dashboard.recentOrders) ? dashboard.recentOrders.slice(0, 25) : [],
+        recentWithdrawals: Array.isArray(dashboard.recentWithdrawals) ? dashboard.recentWithdrawals.slice(0, 25) : [],
+        recentLedger: Array.isArray(dashboard.recentLedger) ? dashboard.recentLedger.slice(0, 30) : [],
+        unifiedOrders: Array.isArray(dashboard.unifiedOrders) ? dashboard.unifiedOrders.slice(0, 30) : []
+      };
+      localStorage.setItem(DASHBOARD_CACHE_KEY, JSON.stringify(compact));
+      idbSet(DASHBOARD_CACHE_KEY, compact).catch(() => {});
+    } catch {
+      // ignore quota errors
+    }
+  },
+
+  getCachedDashboard(): any | null {
+    try {
+      const raw = localStorage.getItem(DASHBOARD_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && parsed.profile && parsed.wallet ? parsed : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async hydrateSessionFromDurableStorage(): Promise<{
+    token: string | null;
+    user: UserProfile | null;
+    dashboard: any | null;
+  }> {
+    let token = readRushToken();
+    let user = this.getStoredUser();
+    let dashboard = this.getCachedDashboard();
+
+    if (!token) {
+      const idbToken = await idbGet<string>(STORAGE_KEY);
+      if (idbToken && typeof idbToken === 'string') {
+        token = idbToken;
+        persistTokenOnly(idbToken);
+      }
+    }
+    if (!user) {
+      const idbUser = await idbGet<UserProfile>(USER_KEY);
+      if (idbUser && idbUser.id) {
+        user = idbUser;
+        try {
+          localStorage.setItem(USER_KEY, JSON.stringify(idbUser));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (!dashboard) {
+      const idbDash = await idbGet<any>(DASHBOARD_CACHE_KEY);
+      if (idbDash && idbDash.profile && idbDash.wallet) {
+        dashboard = idbDash;
+        try {
+          localStorage.setItem(DASHBOARD_CACHE_KEY, JSON.stringify(idbDash));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return { token, user, dashboard };
   },
 
   clearSession() {
@@ -479,12 +765,32 @@ export const rushApi = {
   ): Promise<{
     success: boolean;
     message: string;
+    token?: string;
     syncVerifier?: { verifierSalt: string; verifierHash: string };
   }> {
-    return rushRequest('/api/rush/user/change-password', {
+    const res = await rushRequest<{
+      success: boolean;
+      message: string;
+      token?: string;
+      syncVerifier?: { verifierSalt: string; verifierHash: string };
+    }>('/api/rush/user/change-password', {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword })
     });
+    if (res.token) {
+      const existingUser = this.getStoredUser();
+      if (existingUser) {
+        this.setSession(res.token, existingUser);
+      } else {
+        try {
+          localStorage.setItem(STORAGE_KEY, res.token);
+        } catch {
+          // ignore
+        }
+        writeCookieBackup(res.token);
+      }
+    }
+    return res;
   },
 
   async expireWithdrawal(
@@ -604,7 +910,8 @@ export const rushApi = {
           maxWithdrawInr: 200000,
           defaultBuyFeePercent: 0.5,
           defaultSellFeePercent: 0.75,
-          referralRewardPaise: 10000,
+          referralRewardPaise: 0,
+          referralDepositBonusPercent: 3,
           depositUpiId: 'razypy@ptyes',
           merchantName: 'Razy Pay Global Services',
           isMaintenanceMode: false

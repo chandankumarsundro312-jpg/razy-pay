@@ -50,6 +50,7 @@ import { RushLanding } from './components/rushpay/RushLanding';
 import { RushDashboard } from './components/rushpay/RushDashboard';
 import { RushAuthModal } from './components/rushpay/RushAuthModal';
 import { RazyPayAdminDashboard } from './components/rushpay/RazyPayAdminDashboard';
+import { LiveSupportChatWidget } from './components/rushpay/LiveSupportChatWidget';
 import { rushApi } from './utils/rushApi';
 import { isRunningInWebViewOrApp } from './utils/device';
 import {
@@ -148,7 +149,10 @@ export function App() {
     };
     rates: ExchangeRateConfig;
     config: RushPayPlatformConfig;
-  } | null>(null);
+  } | null>(() => rushApi.getCachedDashboard());
+  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(
+    () => Boolean(rushApi.getToken() || rushApi.getStoredUser()) && !rushApi.getCachedDashboard()
+  );
 
   const [rushPublicInfo, setRushPublicInfo] = useState<{
     rates: ExchangeRateConfig;
@@ -180,7 +184,8 @@ export function App() {
       maxWithdrawInr: 200000,
       defaultBuyFeePercent: 0.5,
       defaultSellFeePercent: 0.75,
-      referralRewardPaise: 10000,
+      referralRewardPaise: 0,
+      referralDepositBonusPercent: 3,
       depositUpiId: 'razypy@ptyes',
       merchantName: 'Razy Pay Global Services',
       isMaintenanceMode: false
@@ -189,84 +194,184 @@ export function App() {
 
   const restoredUserIdsRef = useRef<Set<string>>(new Set());
   const pendingVerifierRef = useRef<{ verifierSalt: string; verifierHash: string } | undefined>(undefined);
+  const lastResumeRefreshAtRef = useRef<number>(0);
 
-  const loadRushData = useCallback(async () => {
+  const loadRushData = useCallback(async (options?: { probeCookie?: boolean }) => {
     try {
-      const publicInfo = await rushApi.getPublicInfo();
-      setRushPublicInfo(publicInfo);
+      // Load public config in parallel so it never delays or blocks authenticated session restore
+      rushApi
+        .getPublicInfo()
+        .then((publicInfo) => setRushPublicInfo(publicInfo))
+        .catch(() => {});
 
-      if (rushApi.getToken()) {
+      // Recover from IndexedDB if Android WebView evicted localStorage
+      let activeToken = rushApi.getToken();
+      if (!activeToken) {
+        const durable = await rushApi.hydrateSessionFromDurableStorage();
+        if (durable.token) {
+          activeToken = durable.token;
+        }
+        if (durable.user) {
+          setRushUser((prev) => prev || durable.user);
+        }
+        if (durable.dashboard) {
+          setRushDashboardData((prev) => prev || durable.dashboard);
+        }
+      }
+
+      const shouldFetchDashboard = Boolean(activeToken || options?.probeCookie);
+      if (!shouldFetchDashboard) {
+        setIsRestoringSession(false);
+        return;
+      }
+
+      try {
+        let d: any;
+        let refreshedToken: string | undefined;
+
+        const fetchDash = () =>
+          rushApi.request<{ success: boolean; data: any; refreshedToken?: string }>(
+            '/api/rush/user/dashboard'
+          );
+
         try {
-          let d = await rushApi.getDashboardData();
-
-          // Once per user session, pull any older/missing records from Cloud Firestore and merge into server store
-          if (d?.profile?.id && !restoredUserIdsRef.current.has(d.profile.id)) {
-            restoredUserIdsRef.current.add(d.profile.id);
+          const dashRes = await fetchDash();
+          d = dashRes.data;
+          refreshedToken = dashRes.refreshedToken;
+        } catch (firstErr: any) {
+          if (firstErr?.status === 401 && activeToken) {
+            // Skip destructive logout if offline or app is currently backgrounded
+            if (
+              (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+              (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+            ) {
+              return;
+            }
+            // Retry twice with backoff so Cloud Run cold starts / Firestore hydration never cause false logouts
             try {
-              const fsBackup = await fetchFullUserBackupFromFirestore(d.profile.id, d.profile.mobile);
-              if (fsBackup) {
-                const syncRes = await rushApi.syncBackupFromFirestore(fsBackup);
-                if (syncRes?.data) {
-                  d = syncRes.data;
-                }
+              await new Promise((r) => setTimeout(r, 900));
+              const retry1 = await fetchDash();
+              d = retry1.data;
+              refreshedToken = retry1.refreshedToken;
+            } catch (secondErr: any) {
+              if (secondErr?.status === 401) {
+                await new Promise((r) => setTimeout(r, 1800));
+                const retry2 = await fetchDash();
+                d = retry2.data;
+                refreshedToken = retry2.refreshedToken;
+              } else {
+                throw secondErr;
               }
-            } catch {
-              // Silent fallback if Firestore is unreachable
             }
-          }
-
-          setRushDashboardData(d);
-          setRushUser(d.profile);
-
-          // Permanently sync User, Wallet, Orders, Withdrawals, Ledger, Referrals & Rewards to Cloud Firestore & Supabase Backend
-          try {
-            const verifier = pendingVerifierRef.current;
-            pendingVerifierRef.current = undefined;
-            syncAllUserDataToFirestore(d, verifier).catch(() => {});
-
-            if (isSupabaseConfigured()) {
-              saveUserToSupabase({
-                id: d.profile.id,
-                mobile: d.profile.mobile,
-                email: d.profile.email,
-                fullName: d.profile.fullName,
-                referralCode: d.profile.referralCode,
-                role: d.profile.role,
-                accountStatus: d.profile.accountStatus,
-                kycStatus: d.profile.kycStatus,
-                createdAt: d.profile.createdAt
-              }).catch(() => {});
-            }
-          } catch (syncErr) {
-            console.warn('Background sync note:', syncErr);
-          }
-        } catch (tokenErr: any) {
-          console.warn('Dashboard fetch warning:', tokenErr);
-          // Only clear session if explicitly rejected with 401 Unauthorized from server
-          if (
-            !rushApi.getToken() ||
-            tokenErr?.message?.includes('Session expired') ||
-            tokenErr?.message?.includes('Authentication required')
-          ) {
-            rushApi.clearSession();
-            setRushUser(null);
-            setRushDashboardData(null);
           } else {
-            // Keep stored user to maintain session across refreshes and momentary network timeouts
-            const cachedUser = rushApi.getStoredUser();
-            if (cachedUser) {
-              setRushUser(cachedUser);
-            }
+            throw firstErr;
           }
+        }
+
+        const effectiveToken = refreshedToken || rushApi.getToken() || activeToken;
+        if (effectiveToken && d?.profile) {
+          rushApi.setSession(effectiveToken, d.profile);
+        }
+        if (d?.profile && d?.wallet) {
+          rushApi.setCachedDashboard(d);
+        }
+
+        // Once per user session, pull any older/missing records from Cloud Firestore and merge into server store
+        if (d?.profile?.id && !restoredUserIdsRef.current.has(d.profile.id)) {
+          restoredUserIdsRef.current.add(d.profile.id);
+          try {
+            const fsBackup = await fetchFullUserBackupFromFirestore(d.profile.id, d.profile.mobile);
+            if (fsBackup) {
+              const syncRes = await rushApi.syncBackupFromFirestore(fsBackup);
+              if (syncRes?.data) {
+                d = syncRes.data;
+                rushApi.setCachedDashboard(d);
+              }
+            }
+          } catch {
+            // Silent fallback if Firestore is unreachable
+          }
+        }
+
+        setRushDashboardData(d);
+        setRushUser(d.profile);
+
+        // Permanently sync User, Wallet, Orders, Withdrawals, Ledger, Referrals & Rewards to Cloud Firestore & Supabase Backend
+        try {
+          const verifier = pendingVerifierRef.current;
+          pendingVerifierRef.current = undefined;
+          syncAllUserDataToFirestore(d, verifier).catch(() => {});
+
+          if (isSupabaseConfigured()) {
+            saveUserToSupabase({
+              id: d.profile.id,
+              mobile: d.profile.mobile,
+              email: d.profile.email,
+              fullName: d.profile.fullName,
+              referralCode: d.profile.referralCode,
+              role: d.profile.role,
+              accountStatus: d.profile.accountStatus,
+              kycStatus: d.profile.kycStatus,
+              createdAt: d.profile.createdAt
+            }).catch(() => {});
+          }
+        } catch (syncErr) {
+          console.warn('Background sync note:', syncErr);
+        }
+      } catch (tokenErr: any) {
+        console.warn('Dashboard fetch warning:', tokenErr);
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const confirmedInvalidSession =
+          tokenErr?.status === 401 &&
+          Boolean(activeToken) &&
+          !isOffline &&
+          !isHidden &&
+          (tokenErr?.errorCode === 'SESSION_INVALID' || tokenErr?.errorCode === 'AUTH_REQUIRED');
+
+        if (confirmedInvalidSession) {
+          rushApi.clearSession();
+          setRushUser(null);
+          setRushDashboardData(null);
+        } else if (activeToken) {
+          // Keep cached user & dashboard intact across momentary network drops or background transitions
+          const cachedUser = rushApi.getStoredUser();
+          const cachedDash = rushApi.getCachedDashboard();
+          if (cachedUser) setRushUser(cachedUser);
+          if (cachedDash) setRushDashboardData((prev) => prev || cachedDash);
         }
       }
     } catch (e) {
       console.error('Failed to load rushpay public data:', e);
+    } finally {
+      setIsRestoringSession(false);
     }
   }, []);
 
   useEffect(() => {
-    loadRushData();
+    // Initial boot: hydrate from IndexedDB and also probe HttpOnly session cookie (Android WebView CookieManager)
+    loadRushData({ probeCookie: true });
+
+    // Preserve session cleanly across Android APK background/foreground transitions, bfcache restores, and reconnects
+    const handleAppResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastResumeRefreshAtRef.current < 3000) return;
+      lastResumeRefreshAtRef.current = now;
+      if (rushApi.getToken() || rushApi.getStoredUser()) {
+        loadRushData({ probeCookie: true });
+      }
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        handleAppResume();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleAppResume);
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('online', handleAppResume);
 
     // Detect referral code from link (supports ?ref=, ?invite=, ?join=, ?code=, ?r= or /join/CODE)
     try {
@@ -288,7 +393,7 @@ export function App() {
           localStorage.setItem('rush_pending_ref', cleanedRef);
         }
         // If user is not logged in and running inside APK, open dedicated Register page
-        if (!rushApi.getToken() && isRunningInWebViewOrApp()) {
+        if (!rushApi.getToken() && !rushApi.getStoredUser() && isRunningInWebViewOrApp()) {
           setRushAuthMode('register');
           setRushAuthOpen(true);
         }
@@ -296,6 +401,12 @@ export function App() {
     } catch {
       // ignore
     }
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleAppResume);
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('online', handleAppResume);
+    };
   }, [loadRushData]);
 
   // Shopping Cart state with localStorage persistence
@@ -1112,7 +1223,7 @@ export function App() {
   if (currentAppView === 'rushpay') {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
-        {/* Dashboard or Landing based on session */}
+        {/* Dashboard, Restoring Splash, or Landing based on session */}
         {rushUser && rushDashboardData ? (
           <RushDashboard
             profile={rushDashboardData.profile}
@@ -1127,7 +1238,7 @@ export function App() {
             rates={rushDashboardData.rates}
             config={rushDashboardData.config}
             teamStats={rushDashboardData.teamStats}
-            onRefreshData={loadRushData}
+            onRefreshData={() => loadRushData()}
             onOpenAdmin={() => {
               setIsAdminLoggedIn(true);
               setIsAdminOpen(true);
@@ -1141,6 +1252,11 @@ export function App() {
               showToast('Logged out of RAZY PAY');
             }}
           />
+        ) : isRestoringSession ? (
+          <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center gap-3 text-slate-300">
+            <div className="w-10 h-10 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
+            <p className="text-sm font-semibold tracking-wide text-slate-400">Restoring your session...</p>
+          </div>
         ) : (
           <RushLanding
             rates={rushPublicInfo.rates}
@@ -1154,7 +1270,7 @@ export function App() {
               setRushAuthMode('register');
               setRushAuthOpen(true);
             }}
-            onOpenDashboard={loadRushData}
+            onOpenDashboard={() => loadRushData({ probeCookie: true })}
           />
         )}
 
@@ -1171,6 +1287,7 @@ export function App() {
                 pendingVerifierRef.current = loginRes.syncVerifier;
               }
               if (loginRes?.dashboardData) {
+                rushApi.setCachedDashboard(loginRes.dashboardData);
                 setRushDashboardData(loginRes.dashboardData);
                 syncAllUserDataToFirestore(loginRes.dashboardData, loginRes.syncVerifier).catch(() => {});
               }
@@ -1179,6 +1296,9 @@ export function App() {
             }}
           />
         )}
+
+        {/* 24/7 Floating Live Customer Support Chat (shown only after login) */}
+        {rushUser && <LiveSupportChatWidget currentUser={rushUser} />}
 
         {/* Secure Comprehensive RazyPay Admin Dashboard Portal */}
         {isAdminOpen && (

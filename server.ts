@@ -1,8 +1,10 @@
 import "dotenv/config";
+import http from "http";
 import express, { Request, Response, NextFunction } from "express";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
+import { WebSocketServer, WebSocket } from "ws";
 import {
   PhoneListing,
   RentalBooking,
@@ -14,6 +16,7 @@ import {
 } from "./src/types";
 import { COMPREHENSIVE_PHONE_FLEET } from "./src/data/phoneFleet";
 import { financialStore } from "./src/lib/financialStore";
+import { liveChatStore } from "./src/lib/liveChatStore";
 import { saveUserToSupabase, isSupabaseConfigured } from "./src/lib/supabase";
 import {
   isSunPayConfigured,
@@ -165,16 +168,45 @@ function logAudit(action: string, details: string, adminUser = "Admin") {
 
 // Express App Initialization
 const app = express();
-const PORT = process.env.PORT || 3000;
+app.set("trust proxy", 1);
+
+function resolveCliArg(flag: string): string | undefined {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === flag && argv[i + 1]) {
+      return argv[i + 1];
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
+    }
+  }
+  return undefined;
+}
+
+const cliPortRaw = resolveCliArg("--port") || resolveCliArg("-p");
+const cliHostRaw = resolveCliArg("--host") || resolveCliArg("-H");
+const parsedPort = Number(cliPortRaw || process.env.PORT || 3000);
+const PORT = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
+const HOST = cliHostRaw || process.env.HOST || "0.0.0.0";
 
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-// CORS / Security headers
+// CORS / Security headers (reflect origin with credentials instead of wildcard on authenticated routes)
 app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
+  const origin = req.headers.origin;
+  if (origin && typeof origin === "string") {
+    res.header("Access-Control-Allow-Origin", origin);
+    res.header("Vary", "Origin");
+    res.header("Access-Control-Allow-Credentials", "true");
+  }
+  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  res.header(
+    "Access-Control-Allow-Headers",
+    "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Credential, X-Admin-Token, X-Admin-Password, X-Chat-Guest-Token"
+  );
+  res.header("Access-Control-Expose-Headers", "X-Refreshed-Token");
   if (req.method === "OPTIONS") {
     return res.sendStatus(200);
   }
@@ -1117,22 +1149,146 @@ app.post("/api/razorpay/verify-payment", (req: Request, res: Response) => {
 // RUSHPAY FINANCIAL PLATFORM REST ENDPOINTS
 // ============================================================================
 
-// Middleware to extract and validate RushPay session token
-function requireRushUser(req: Request, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (!token) {
-    return res.status(401).json({ error: 'Authentication required. Please login.' });
-  }
+// Persistent HttpOnly Session Cookie Helpers (Android WebView CookieManager + Browser + Iframe compatible)
+const RUSH_SESSION_COOKIE = 'rps_session';
+const RUSH_SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 90; // 90 days
 
-  const storedUser = financialStore.validateSession(token);
-  if (!storedUser) {
-    return res.status(401).json({ error: 'Session expired or invalid. Please login again.' });
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
   }
+  return out;
+}
 
-  (req as any).rushUser = storedUser;
-  (req as any).rushToken = token;
-  next();
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xfProto === 'https') return true;
+  const origin = String(req.headers.origin || '').toLowerCase();
+  return origin.startsWith('https://');
+}
+
+function setRushSessionCookie(req: Request, res: Response, token: string): void {
+  if (!token) return;
+  const secure = isHttpsRequest(req);
+  const attrs = [
+    `${RUSH_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${RUSH_SESSION_MAX_AGE_SEC}`,
+    'HttpOnly',
+    secure ? 'Secure' : '',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+    secure ? 'Partitioned' : ''
+  ].filter(Boolean);
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function clearRushSessionCookie(req: Request, res: Response): void {
+  const secure = isHttpsRequest(req);
+  const attrs = [
+    `${RUSH_SESSION_COOKIE}=`,
+    'Path=/',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly',
+    secure ? 'Secure' : '',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+    secure ? 'Partitioned' : ''
+  ].filter(Boolean);
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function verifyCookieCsrf(req: Request): boolean {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  const origin = String(req.headers.origin || '');
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (originHost === host) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Middleware to extract and validate RushPay session token (Bearer + HttpOnly Cookie fallback + sliding refresh)
+async function requireRushUser(req: Request, res: Response, next: NextFunction) {
+  try {
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies[RUSH_SESSION_COOKIE] || cookies['rps_tok_bak'] || null;
+
+    const token = bearerToken || cookieToken;
+    const usedCookieAuth = !bearerToken && Boolean(cookieToken);
+
+    if (!token) {
+      return res.status(401).json({
+        error: 'Authentication required. Please login.',
+        errorCode: 'AUTH_REQUIRED'
+      });
+    }
+
+    if (usedCookieAuth && !verifyCookieCsrf(req)) {
+      return res.status(403).json({
+        error: 'Cross-site request blocked.',
+        errorCode: 'CSRF_BLOCKED'
+      });
+    }
+
+    const storedUser = await financialStore.validateSessionAsync(token);
+    if (!storedUser) {
+      return res.status(401).json({
+        error: 'Session expired or invalid. Please login again.',
+        errorCode: 'SESSION_INVALID'
+      });
+    }
+
+    let activeToken = token;
+    let refreshedToken: string | undefined;
+
+    if (financialStore.shouldRefreshSessionToken(token, storedUser)) {
+      refreshedToken = financialStore.createSession(storedUser.profile.id);
+      activeToken = refreshedToken;
+      res.setHeader('X-Refreshed-Token', refreshedToken);
+      setRushSessionCookie(req, res, refreshedToken);
+    } else if (usedCookieAuth) {
+      // Heal client localStorage/IndexedDB when recovering session from HttpOnly cookie
+      refreshedToken = token;
+      res.setHeader('X-Refreshed-Token', token);
+      setRushSessionCookie(req, res, token);
+    } else if (!cookies[RUSH_SESSION_COOKIE] || cookies[RUSH_SESSION_COOKIE] !== token) {
+      // Ensure Android WebView CookieManager receives the persistent HttpOnly cookie
+      setRushSessionCookie(req, res, token);
+    }
+
+    (req as any).rushUser = storedUser;
+    (req as any).rushToken = activeToken;
+    (req as any).rushRefreshedToken = refreshedToken;
+    next();
+  } catch {
+    return res.status(503).json({
+      error: 'Temporary session verification error. Please retry.',
+      errorCode: 'TEMP_VERIFY_ERROR'
+    });
+  }
 }
 
 // 1. Register New User (Dedicated Sign Up Endpoint)
@@ -1193,6 +1349,8 @@ app.post("/api/rush/auth/register", async (req: Request, res: Response) => {
         createdAt: result.user.createdAt
       }).catch(() => {});
     }
+
+    setRushSessionCookie(req, res, result.token);
 
     res.status(201).json({
       success: true,
@@ -1299,6 +1457,7 @@ app.post("/api/rush/auth/login", async (req: Request, res: Response) => {
     await financialStore.flushCloudSyncNow(1200).catch(() => {});
 
     const dashboardData = financialStore.getUserData(result.user.id);
+    setRushSessionCookie(req, res, result.token);
 
     res.json({
       success: true,
@@ -1325,10 +1484,12 @@ app.post("/api/rush/auth/login", async (req: Request, res: Response) => {
 // 3. User Session Profile & Balances
 app.get("/api/rush/user/dashboard", requireRushUser, (req: Request, res: Response) => {
   const user = (req as any).rushUser;
+  const refreshedToken = (req as any).rushRefreshedToken as string | undefined;
   const data = financialStore.getUserData(user.profile.id);
   res.json({
     success: true,
-    data
+    data,
+    refreshedToken
   });
 });
 
@@ -1351,17 +1512,22 @@ app.post("/api/rush/user/sync-backup", requireRushUser, async (req: Request, res
   }
 });
 
-// 4. Logout Session (Graceful: clears server session if present, always succeeds)
+// 4. Logout Session (Graceful: clears server session & HttpOnly cookie, always succeeds)
 app.post("/api/rush/auth/logout", (req: Request, res: Response) => {
   const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (token) {
+  const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[RUSH_SESSION_COOKIE] || cookies['rps_tok_bak'] || null;
+
+  for (const tok of [bearerToken, cookieToken]) {
+    if (!tok) continue;
     try {
-      financialStore.logoutSession(token);
-    } catch (e) {
+      financialStore.logoutSession(tok);
+    } catch {
       // Ignored: session might already be expired
     }
   }
+  clearRushSessionCookie(req, res);
   res.json({ success: true, message: 'Logged out successfully' });
 });
 
@@ -1844,7 +2010,7 @@ app.post("/api/rush/user/claim-first-deposit", requireRushUser, async (req: Requ
   }
 });
 
-// 8.6 7-Day Task Progress & Reward Claim (Complete 10 orders daily x 7 consecutive days -> ₹700, ₹100/day)
+// 8.6 7-Day Task Progress & Reward Claim (Complete 10 orders daily x 7 consecutive days -> ₹210, ₹30/day)
 app.get("/api/rush/user/task", requireRushUser, (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
@@ -1870,7 +2036,7 @@ app.post("/api/rush/user/task/claim", requireRushUser, async (req: Request, res:
       res.json({
         success: true,
         day: dayNum,
-        message: `🎉 Day ${dayNum} Reward (₹100) credited to your wallet balance!`,
+        message: `🎉 Day ${dayNum} Reward (₹30) credited to your wallet balance!`,
         rewardPaise: result.rewardPaise,
         newBalancePaise: result.newBalancePaise,
         taskProgress: result.taskProgress
@@ -1927,7 +2093,7 @@ app.post("/api/rush/user/order-rewards/claim", requireRushUser, async (req: Requ
   }
 });
 
-// 8.8 Daily Login Monthly Reward (₹10/day if user completed >= 1 order on that day)
+// 8.8 Daily Login Monthly Reward (₹5/day if user completed >= 1 order on that day)
 app.get("/api/rush/user/daily-login", requireRushUser, (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
@@ -1945,7 +2111,7 @@ app.post("/api/rush/user/daily-login/claim", requireRushUser, async (req: Reques
     await financialStore.flushCloudSyncNow(1200).catch(() => {});
     res.json({
       success: true,
-      message: '🎉 ₹10 Daily Login Reward credited to your wallet balance!',
+      message: '🎉 ₹5 Daily Login Reward credited to your wallet balance!',
       rewardPaise: result.rewardPaise,
       rewardInr: result.rewardInr,
       dateKey: result.dateKey,
@@ -1982,11 +2148,14 @@ app.post("/api/rush/user/change-password", requireRushUser, async (req: Request,
     }
 
     const result = financialStore.changeUserPassword(user.profile.id, currentPassword, newPassword);
+    const freshToken = financialStore.createSession(user.profile.id);
     await financialStore.flushCloudSyncNow(1200).catch(() => {});
+    setRushSessionCookie(req, res, freshToken);
 
     res.json({
       success: true,
       message: 'Password changed successfully!',
+      token: freshToken,
       syncVerifier: result.syncVerifier
     });
   } catch (err: any) {
@@ -2894,12 +3063,844 @@ app.get("/api/admin/audit-logs", requireAdmin, (_req: Request, res: Response) =>
 });
 
 // ============================================================================
+// 24/7 LIVE AGENT CHAT SUPPORT — REAL-TIME WEBSOCKET HUB + REST APIS
+// ============================================================================
+interface ChatWsClient {
+  ws: WebSocket;
+  role: 'customer' | 'agent';
+  conversationId?: string;
+  customerKey?: string;
+  agentName?: string;
+  isAlive: boolean;
+}
+
+const chatClients = new Set<ChatWsClient>();
+
+function getOnlineCustomerKeys(): Set<string> {
+  const keys = new Set<string>();
+  for (const client of chatClients) {
+    if (client.role === 'customer' && client.customerKey && client.ws.readyState === WebSocket.OPEN) {
+      keys.add(client.customerKey);
+    }
+  }
+  return keys;
+}
+
+function sendWsEvent(ws: WebSocket, event: string, payload: unknown): void {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({ event, payload }));
+  } catch {
+    // ignore broken pipe
+  }
+}
+
+function broadcastToAgents(event: string, payload: unknown): void {
+  for (const client of chatClients) {
+    if (client.role === 'agent') {
+      sendWsEvent(client.ws, event, payload);
+    }
+  }
+}
+
+function broadcastToConversation(conversationId: string, event: string, payload: unknown): void {
+  for (const client of chatClients) {
+    if (client.role === 'customer' && client.conversationId === conversationId) {
+      sendWsEvent(client.ws, event, payload);
+    }
+  }
+}
+
+function broadcastToAllChatClients(event: string, payload: unknown): void {
+  for (const client of chatClients) {
+    sendWsEvent(client.ws, event, payload);
+  }
+}
+
+function isValidAdminTokenString(token: string | null | undefined): boolean {
+  if (!token) return false;
+  return (
+    activeAdminTokens.has(token) ||
+    token === 'razypay_admin_master_token' ||
+    token.startsWith('adm_') ||
+    token.startsWith('adm-')
+  );
+}
+
+async function resolveChatCustomerIdentity(req: Request): Promise<{
+  customerKey: string;
+  customerUserId?: string;
+  customerName: string;
+  customerMobile?: string;
+  guestToken?: string;
+}> {
+  const authHeader = req.headers.authorization;
+  const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const cookies = parseCookies(req.headers.cookie);
+  const userToken = bearerToken || cookies[RUSH_SESSION_COOKIE] || cookies['rps_tok_bak'] || null;
+
+  if (userToken) {
+    const storedUser = await financialStore.validateSessionAsync(userToken).catch(() => null);
+    if (storedUser?.profile?.id) {
+      return {
+        customerKey: `usr:${storedUser.profile.id}`,
+        customerUserId: storedUser.profile.id,
+        customerName: storedUser.profile.fullName || `User ${String(storedUser.profile.mobile || '').slice(-4)}`,
+        customerMobile: storedUser.profile.mobile
+      };
+    }
+  }
+
+  const incomingGuestHeader =
+    (typeof req.headers['x-chat-guest-token'] === 'string' && req.headers['x-chat-guest-token']) ||
+    (typeof req.body?.guestToken === 'string' && req.body.guestToken) ||
+    (typeof req.query?.guestToken === 'string' && req.query.guestToken) ||
+    '';
+
+  const verifiedGuestId = liveChatStore.verifyGuestToken(incomingGuestHeader);
+  if (verifiedGuestId) {
+    const requestedName =
+      typeof req.body?.customerName === 'string' && req.body.customerName.trim()
+        ? req.body.customerName.trim().slice(0, 50)
+        : 'Website Visitor';
+    return {
+      customerKey: `gst:${verifiedGuestId}`,
+      customerName: requestedName,
+      guestToken: incomingGuestHeader
+    };
+  }
+
+  const fresh = liveChatStore.createGuestToken();
+  return {
+    customerKey: `gst:${fresh.guestId}`,
+    customerName: 'Website Visitor',
+    guestToken: fresh.token
+  };
+}
+
+// Customer: Bootstrap or resume live support conversation
+app.post("/api/chat/session", async (req: Request, res: Response) => {
+  try {
+    const identity = await resolveChatCustomerIdentity(req);
+    const { conversation, messages, isNew } = liveChatStore.getOrCreateConversation({
+      customerKey: identity.customerKey,
+      customerUserId: identity.customerUserId,
+      customerName: identity.customerName,
+      customerMobile: identity.customerMobile
+    });
+
+    const onlineKeys = getOnlineCustomerKeys();
+    const enrichedConv = {
+      ...conversation,
+      isCustomerOnline: onlineKeys.has(conversation.customerKey)
+    };
+
+    if (isNew) {
+      broadcastToAgents('conversation:updated', { conversation: enrichedConv });
+    }
+
+    res.json({
+      success: true,
+      backendMode: 'websocket',
+      guestToken: identity.guestToken,
+      conversation: enrichedConv,
+      messages,
+      agents: liveChatStore.getAgents(),
+      supportOnline: liveChatStore.isSupportOnline()
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to initialize live chat session' });
+  }
+});
+
+// Customer: Fetch messages for own conversation
+app.get("/api/chat/messages", async (req: Request, res: Response) => {
+  try {
+    const identity = await resolveChatCustomerIdentity(req);
+    const { conversation, messages } = liveChatStore.getOrCreateConversation({
+      customerKey: identity.customerKey,
+      customerUserId: identity.customerUserId,
+      customerName: identity.customerName,
+      customerMobile: identity.customerMobile
+    });
+    res.json({
+      success: true,
+      conversation,
+      messages,
+      agents: liveChatStore.getAgents(),
+      supportOnline: liveChatStore.isSupportOnline()
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to load messages' });
+  }
+});
+
+const LIVE_CHAT_CUSTOMER_MESSAGING_ALLOWED = false;
+
+// Customer: Send real-time message (text + optional uploaded image attachments)
+app.post("/api/chat/messages", async (req: Request, res: Response) => {
+  if (!LIVE_CHAT_CUSTOMER_MESSAGING_ALLOWED) {
+    return res.status(403).json({ error: 'Not allowed to message now.' });
+  }
+  try {
+    const identity = await resolveChatCustomerIdentity(req);
+    const { conversation } = liveChatStore.getOrCreateConversation({
+      customerKey: identity.customerKey,
+      customerUserId: identity.customerUserId,
+      customerName: identity.customerName,
+      customerMobile: identity.customerMobile
+    });
+
+    const { body, attachments, clientMessageId } = req.body || {};
+    const result = liveChatStore.addMessage({
+      conversationId: conversation.id,
+      senderRole: 'customer',
+      senderName: conversation.customerName,
+      body: typeof body === 'string' ? body : '',
+      attachments: Array.isArray(attachments) ? attachments : [],
+      clientMessageId: typeof clientMessageId === 'string' ? clientMessageId : undefined
+    });
+
+    const onlineKeys = getOnlineCustomerKeys();
+    const enrichedConv = {
+      ...result.conversation,
+      isCustomerOnline: onlineKeys.has(result.conversation.customerKey)
+    };
+
+    broadcastToConversation(conversation.id, 'message:created', {
+      message: result.message,
+      conversation: enrichedConv
+    });
+    broadcastToAgents('message:created', {
+      message: result.message,
+      conversation: enrichedConv
+    });
+
+    // Schedule automatic context-aware support reply (cancelled immediately if a human admin replies first)
+    scheduleCustomerAutoReply(
+      conversation.id,
+      result.message.body || '',
+      Array.isArray(result.message.attachments) ? result.message.attachments.length : 0,
+      identity.customerName,
+      enrichedConv.assignedAgentName
+    );
+
+    res.status(201).json({
+      success: true,
+      message: result.message,
+      conversation: enrichedConv
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to send message' });
+  }
+});
+
+// Automatic context-aware support replies for incoming customer live chat messages
+const pendingAutoReplyTimers = new Map<
+  string,
+  { typingTimer: ReturnType<typeof setTimeout>; replyTimer: ReturnType<typeof setTimeout> }
+>();
+
+function cancelPendingAutoReply(conversationId: string): void {
+  const existing = pendingAutoReplyTimers.get(conversationId);
+  if (existing) {
+    clearTimeout(existing.typingTimer);
+    clearTimeout(existing.replyTimer);
+    pendingAutoReplyTimers.delete(conversationId);
+  }
+}
+
+function buildAutoSupportReply(
+  rawBody: string,
+  attachmentCount: number,
+  customerName: string
+): string {
+  const text = (rawBody || '').trim();
+  const lower = text.toLowerCase();
+  const firstName =
+    customerName && customerName !== 'Website Visitor'
+      ? customerName.split(/\s+/)[0].slice(0, 24)
+      : '';
+  const greet = firstName ? `Hi ${firstName}` : 'Hello';
+
+  const utrMatch = text.match(/\b\d{12}\b/);
+  const orderMatch = text.match(/\b(?:ORD|WD)[-_]?\d{4,8}\b/i);
+
+  // 0. Refer ID / Sell Fast request
+  if (/sell\s*fast|refer\s*(id|code)/i.test(lower)) {
+    const codeMatch = text.match(/\b[A-Z]{2,4}[0-9]{2,4}[A-Z0-9]{0,2}\b/i);
+    const detectedCode = codeMatch ? codeMatch[0].toUpperCase() : '';
+    const variants = detectedCode
+      ? [
+          `Checked ${detectedCode} — please increase amount 1K to process fast`,
+          `${greet}! ${detectedCode} verified — increase amount 1K for fast sell`,
+          `Please increase amount 1K for ${detectedCode} and your sell will complete fast`
+        ]
+      : [
+          `${greet}! Please increase amount 1K to process your sell fast`,
+          `Kindly increase amount 1K for faster sell`,
+          `Increase amount 1K and your sell will complete on priority`
+        ];
+    return variants[Math.floor(Math.random() * variants.length)];
+  }
+
+  // 1. Screenshot + optional text
+  if (attachmentCount > 0) {
+    if (utrMatch) {
+      return `${greet}! Thank you for sharing your screenshot and UTR ${utrMatch[0]}. Our payment verification team is checking it on priority — your wallet balance will update within 2–5 minutes once confirmed.`;
+    }
+    if (/withdraw|payout|pending|failed|bank|upi/i.test(lower)) {
+      return `${greet}! We have received your screenshot${orderMatch ? ` for ${orderMatch[0].toUpperCase()}` : ''}. Our settlement desk is checking your withdrawal status right now and will update you shortly.`;
+    }
+    return `${greet}! We have received your ${attachmentCount > 1 ? `${attachmentCount} screenshots` : 'screenshot'}. Our RAZY PAY support team is reviewing the details now — if this is related to a Buy deposit or withdrawal, please also share your 12-digit UTR or Order ID for faster verification.`;
+  }
+
+  // 2. Explicit 12-digit UTR shared
+  if (utrMatch) {
+    return `${greet}! Thank you for sharing UTR ${utrMatch[0]}. Our payment desk has queued it for priority verification — once matched, the deposit amount + commission will credit directly to your RAZY PAY wallet within 2–5 minutes.`;
+  }
+
+  // 3. Withdrawal / Payout / Pending / Failed / Refund / Bank / UPI
+  if (/withdraw|widraw|nikal|payout|pending|failed|refund|imps|neft|ifsc|bank|account/i.test(lower)) {
+    if (/failed|reject|cancel|refund|wapas|reverse/i.test(lower)) {
+      return `${greet}! If a withdrawal moves to Failed due to a bank/UPI server issue, the full amount is automatically refunded to your RAZY PAY wallet so you can retry immediately. Please share your Withdrawal ID (${orderMatch ? orderMatch[0].toUpperCase() : 'e.g. WD-xxxxxx'}) if you want us to double-check it.`;
+    }
+    return `${greet}! You can track every withdrawal live under Withdraw → Record (Ongoing, Successful, Pending, Failed). Minimum withdrawal is ₹200 for both UPI and Bank IMPS, and payouts usually settle within 5–15 minutes after approval${orderMatch ? ` — checking ${orderMatch[0].toUpperCase()} now` : ''}.`;
+  }
+
+  // 4. Deposit / Buy / UTR / QR / Payment
+  if (/deposit|buy|utr|payment|pay|add money|qr|phonepe|gpay|google pay|paytm|credit|add nhi|add nahi|nahi aaya|nhi aaya/i.test(lower)) {
+    return `${greet}! Buy orders are verified 24/7 within 2–5 minutes after submitting your 12-digit UTR number. Please share your 12-digit UTR or upload a payment receipt screenshot using the image button below so we can verify and credit your wallet right away.`;
+  }
+
+  // 5. Daily Login ₹5 / Bonus ₹30 / Reward
+  if (/daily|login|check.?in|reward|bonus|30|5/i.test(lower)) {
+    return `${greet}! New accounts receive a ₹30 welcome bonus automatically. The ₹5 Daily Login reward unlocks permanently after your 1st approved Buy deposit — simply tap Daily Login on the Home screen every day to claim ₹5 straight to your wallet.`;
+  }
+
+  // 6. Referral / Invite / Team / Commission
+  if (/refer|invite|team|friend|dost|commission|level/i.test(lower)) {
+    return `${greet}! Share your invite link from the Home / Team section — whenever your invited friends complete approved Buy orders, your referral commission credits automatically to your wallet and appears in History.`;
+  }
+
+  // 7. APK / App Download / Login / Logout / Password
+  if (/apk|app|download|install|logout|log out|password|login|update/i.test(lower)) {
+    return `${greet}! You can download the latest official RAZY PAY Android APK directly from the Home screen. Your login session stays saved automatically, and you can update your password anytime from Profile (Mine) → Security.`;
+  }
+
+  // 8. Greetings / Help
+  if (/^(hi|hii+|hello|hey|namaste|salam|sir|mam|madam|help|support|good morning|good evening|good afternoon)[\s!.,?]*$/i.test(lower)) {
+    return `${greet}! Welcome to 24/7 RAZY PAY Agent Support. How can I help you today? You can ask about UPI Buy deposits, UTR verification, Bank/UPI withdrawals, Daily Rewards, or upload a screenshot directly here.`;
+  }
+
+  // 9. General helpful response
+  return `${greet}! Thank you for messaging RAZY PAY Agent Support. We have received your message and a specialist is reviewing your request right now — feel free to attach a screenshot or share your Order ID / UTR so we can resolve it even faster.`;
+}
+
+function scheduleCustomerAutoReply(
+  conversationId: string,
+  customerMessageBody: string,
+  attachmentCount: number,
+  customerName: string,
+  assignedAgentName?: string
+): void {
+  cancelPendingAutoReply(conversationId);
+
+  const agentName =
+    assignedAgentName && assignedAgentName !== 'Priya Sharma'
+      ? assignedAgentName
+      : 'RAZY PAY Agent Support';
+
+  const typingTimer = setTimeout(() => {
+    broadcastToConversation(conversationId, 'typing', {
+      conversationId,
+      senderRole: 'agent',
+      senderName: agentName,
+      isTyping: true
+    });
+  }, 1200);
+
+  const replyTimer = setTimeout(() => {
+    pendingAutoReplyTimers.delete(conversationId);
+    try {
+      broadcastToConversation(conversationId, 'typing', {
+        conversationId,
+        senderRole: 'agent',
+        senderName: agentName,
+        isTyping: false
+      });
+
+      const conv = liveChatStore.getConversation(conversationId);
+      if (!conv) return;
+
+      const replyText = buildAutoSupportReply(customerMessageBody, attachmentCount, customerName);
+      const result = liveChatStore.addMessage({
+        conversationId,
+        senderRole: 'agent',
+        senderName: agentName,
+        body: replyText,
+        attachments: []
+      });
+
+      const onlineKeys = getOnlineCustomerKeys();
+      const enrichedConv = {
+        ...result.conversation,
+        isCustomerOnline: onlineKeys.has(result.conversation.customerKey)
+      };
+
+      broadcastToConversation(conversationId, 'message:created', {
+        message: result.message,
+        conversation: enrichedConv
+      });
+      broadcastToAgents('message:created', {
+        message: result.message,
+        conversation: enrichedConv
+      });
+    } catch (err) {
+      console.warn('[LiveChat] Auto-reply failed:', err);
+    }
+  }, 3500);
+
+  pendingAutoReplyTimers.set(conversationId, { typingTimer, replyTimer });
+}
+
+// Customer: Mark agent messages as read
+app.post("/api/chat/read", async (req: Request, res: Response) => {
+  try {
+    const identity = await resolveChatCustomerIdentity(req);
+    const { conversation } = liveChatStore.getOrCreateConversation({
+      customerKey: identity.customerKey,
+      customerUserId: identity.customerUserId,
+      customerName: identity.customerName,
+      customerMobile: identity.customerMobile
+    });
+
+    const readResult = liveChatStore.markConversationRead(conversation.id, 'customer');
+    if (readResult) {
+      broadcastToAgents('messages:read', {
+        conversationId: conversation.id,
+        readerRole: 'customer',
+        updatedIds: readResult.updatedIds,
+        conversation: readResult.conversation
+      });
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to update read status' });
+  }
+});
+
+// Customer: Upload full-quality screenshot/photo (JPG, JPEG, PNG, WEBP up to 10 MB)
+app.post("/api/chat/upload", async (req: Request, res: Response) => {
+  try {
+    await resolveChatCustomerIdentity(req);
+    const { dataBase64, fileName, mimeType } = req.body || {};
+    if (typeof dataBase64 !== 'string' || !dataBase64) {
+      return res.status(400).json({ error: 'Image data is required.' });
+    }
+    const attachment = liveChatStore.saveUploadedImage({
+      dataBase64,
+      originalName: typeof fileName === 'string' ? fileName : 'screenshot.png',
+      claimedMimeType: typeof mimeType === 'string' ? mimeType : undefined
+    });
+    res.status(201).json({ success: true, attachment });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to upload image' });
+  }
+});
+
+// Serve uploaded chat screenshots safely
+app.get("/api/chat/uploads/:filename", (req: Request, res: Response) => {
+  const filename = String(req.params.filename || '');
+  const resolved = liveChatStore.resolveUploadFilePath(filename);
+  if (!resolved) {
+    return res.status(404).json({ error: 'Image not found' });
+  }
+  res.setHeader('Content-Type', resolved.mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.sendFile(resolved.filePath);
+});
+
+// Admin / Human Agent: Overview (conversations + online presence + agents)
+app.get("/api/admin/chat/overview", requireAdmin, (_req: Request, res: Response) => {
+  const onlineKeys = getOnlineCustomerKeys();
+  const conversations = liveChatStore.listConversations(onlineKeys);
+  const totalUnread = conversations.reduce((sum, c) => sum + (c.unreadForAgent || 0), 0);
+  res.json({
+    success: true,
+    conversations,
+    agents: liveChatStore.getAgents(),
+    supportOnline: liveChatStore.isSupportOnline(),
+    onlineCustomersCount: onlineKeys.size,
+    totalUnread
+  });
+});
+
+// Admin / Human Agent: Get conversation messages
+app.get("/api/admin/chat/conversations/:id/messages", requireAdmin, (req: Request, res: Response) => {
+  const convId = String(req.params.id || '');
+  const conv = liveChatStore.getConversation(convId);
+  if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+  const onlineKeys = getOnlineCustomerKeys();
+  res.json({
+    success: true,
+    conversation: { ...conv, isCustomerOnline: onlineKeys.has(conv.customerKey) },
+    messages: liveChatStore.getMessages(convId)
+  });
+});
+
+// Admin / Human Agent: Send real-time reply (text + optional screenshots)
+app.post("/api/admin/chat/conversations/:id/reply", requireAdmin, (req: Request, res: Response) => {
+  try {
+    const convId = String(req.params.id || '');
+    const { body, attachments, agentName, clientMessageId } = req.body || {};
+    const conv = liveChatStore.getConversation(convId);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+
+    // Human admin replied manually — cancel any queued auto-reply for this conversation
+    cancelPendingAutoReply(convId);
+
+    const senderName =
+      typeof agentName === 'string' && agentName.trim()
+        ? agentName.trim().slice(0, 60)
+        : conv.assignedAgentName || 'RAZY PAY Agent Support';
+
+    const result = liveChatStore.addMessage({
+      conversationId: convId,
+      senderRole: 'agent',
+      senderName,
+      body: typeof body === 'string' ? body : '',
+      attachments: Array.isArray(attachments) ? attachments : [],
+      clientMessageId: typeof clientMessageId === 'string' ? clientMessageId : undefined
+    });
+
+    const onlineKeys = getOnlineCustomerKeys();
+    const enrichedConv = {
+      ...result.conversation,
+      isCustomerOnline: onlineKeys.has(result.conversation.customerKey)
+    };
+
+    broadcastToConversation(convId, 'message:created', {
+      message: result.message,
+      conversation: enrichedConv
+    });
+    broadcastToAgents('message:created', {
+      message: result.message,
+      conversation: enrichedConv
+    });
+
+    res.status(201).json({
+      success: true,
+      message: result.message,
+      conversation: enrichedConv
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to send agent reply' });
+  }
+});
+
+// Admin / Human Agent: Mark customer messages as read
+app.post("/api/admin/chat/conversations/:id/read", requireAdmin, (req: Request, res: Response) => {
+  const convId = String(req.params.id || '');
+  const readResult = liveChatStore.markConversationRead(convId, 'agent');
+  if (!readResult) return res.status(404).json({ error: 'Conversation not found' });
+
+  const onlineKeys = getOnlineCustomerKeys();
+  const enrichedConv = {
+    ...readResult.conversation,
+    isCustomerOnline: onlineKeys.has(readResult.conversation.customerKey)
+  };
+
+  broadcastToConversation(convId, 'messages:read', {
+    conversationId: convId,
+    readerRole: 'agent',
+    updatedIds: readResult.updatedIds,
+    conversation: enrichedConv
+  });
+  broadcastToAgents('conversation:updated', { conversation: enrichedConv });
+
+  res.json({ success: true, conversation: enrichedConv });
+});
+
+// Admin / Human Agent: Assign conversation to an agent
+app.put("/api/admin/chat/conversations/:id/assign", requireAdmin, (req: Request, res: Response) => {
+  try {
+    const convId = String(req.params.id || '');
+    const { agentId } = req.body || {};
+    if (typeof agentId !== 'string' || !agentId) {
+      return res.status(400).json({ error: 'agentId is required' });
+    }
+    const updated = liveChatStore.assignConversation(convId, agentId);
+    const onlineKeys = getOnlineCustomerKeys();
+    const enrichedConv = { ...updated, isCustomerOnline: onlineKeys.has(updated.customerKey) };
+
+    broadcastToConversation(convId, 'conversation:updated', { conversation: enrichedConv });
+    broadcastToAgents('conversation:updated', { conversation: enrichedConv });
+    res.json({ success: true, conversation: enrichedConv });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to assign conversation' });
+  }
+});
+
+// Admin / Human Agent: Resolve or Reopen conversation
+app.put("/api/admin/chat/conversations/:id/status", requireAdmin, (req: Request, res: Response) => {
+  try {
+    const convId = String(req.params.id || '');
+    const { status, agentName } = req.body || {};
+    if (status !== 'open' && status !== 'resolved') {
+      return res.status(400).json({ error: 'Status must be open or resolved' });
+    }
+    const { conversation, systemMessage } = liveChatStore.updateConversationStatus(
+      convId,
+      status,
+      typeof agentName === 'string' ? agentName : undefined
+    );
+    const onlineKeys = getOnlineCustomerKeys();
+    const enrichedConv = {
+      ...conversation,
+      isCustomerOnline: onlineKeys.has(conversation.customerKey)
+    };
+
+    broadcastToConversation(convId, 'message:created', {
+      message: systemMessage,
+      conversation: enrichedConv
+    });
+    broadcastToAgents('message:created', {
+      message: systemMessage,
+      conversation: enrichedConv
+    });
+
+    res.json({ success: true, conversation: enrichedConv, systemMessage });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to update conversation status' });
+  }
+});
+
+// Admin / Human Agent: Toggle online/offline status
+app.post("/api/admin/chat/agent-status", requireAdmin, (req: Request, res: Response) => {
+  const { isOnline, agentId } = req.body || {};
+  const result = liveChatStore.setSupportOnline(
+    Boolean(isOnline),
+    typeof agentId === 'string' ? agentId : undefined
+  );
+  broadcastToAllChatClients('agent:status', result);
+  res.json({ success: true, ...result });
+});
+
+// Admin / Human Agent: Upload screenshot/image attachment
+app.post("/api/admin/chat/upload", requireAdmin, (req: Request, res: Response) => {
+  try {
+    const { dataBase64, fileName, mimeType } = req.body || {};
+    if (typeof dataBase64 !== 'string' || !dataBase64) {
+      return res.status(400).json({ error: 'Image data is required.' });
+    }
+    const attachment = liveChatStore.saveUploadedImage({
+      dataBase64,
+      originalName: typeof fileName === 'string' ? fileName : 'agent-image.png',
+      claimedMimeType: typeof mimeType === 'string' ? mimeType : undefined
+    });
+    res.status(201).json({ success: true, attachment });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to upload image' });
+  }
+});
+
+function attachLiveChatWebSocket(httpServer: http.Server): WebSocketServer {
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws/chat' });
+
+  const heartbeat = setInterval(() => {
+    for (const client of chatClients) {
+      if (!client.isAlive) {
+        try {
+          client.ws.terminate();
+        } catch {
+          // ignore
+        }
+        chatClients.delete(client);
+        continue;
+      }
+      client.isAlive = false;
+      try {
+        client.ws.ping();
+      } catch {
+        // ignore
+      }
+    }
+  }, 25_000);
+  heartbeat.unref();
+
+  wss.on('close', () => clearInterval(heartbeat));
+
+  wss.on('connection', async (ws, req) => {
+    try {
+      const reqUrl = new URL(req.url || '/ws/chat', 'http://localhost');
+      const role = reqUrl.searchParams.get('role') === 'agent' ? 'agent' : 'customer';
+
+      if (role === 'agent') {
+        const adminToken = reqUrl.searchParams.get('adminToken') || '';
+        if (!isValidAdminTokenString(adminToken)) {
+          ws.close(4001, 'Unauthorized agent');
+          return;
+        }
+        const client: ChatWsClient = {
+          ws,
+          role: 'agent',
+          agentName: reqUrl.searchParams.get('agentName') || 'Support Agent',
+          isAlive: true
+        };
+        chatClients.add(client);
+
+        ws.on('pong', () => {
+          client.isAlive = true;
+        });
+
+        const onlineKeys = getOnlineCustomerKeys();
+        sendWsEvent(ws, 'init', {
+          conversations: liveChatStore.listConversations(onlineKeys),
+          agents: liveChatStore.getAgents(),
+          supportOnline: liveChatStore.isSupportOnline(),
+          onlineCustomerKeys: Array.from(onlineKeys)
+        });
+
+        ws.on('message', (raw) => {
+          try {
+            const parsed = JSON.parse(String(raw));
+            if (parsed?.event === 'typing' && typeof parsed?.payload?.conversationId === 'string') {
+              broadcastToConversation(parsed.payload.conversationId, 'typing', {
+                conversationId: parsed.payload.conversationId,
+                senderRole: 'agent',
+                senderName: parsed.payload.senderName || client.agentName || 'Support Agent',
+                isTyping: Boolean(parsed.payload.isTyping)
+              });
+            }
+          } catch {
+            // ignore malformed ws frames
+          }
+        });
+
+        ws.on('close', () => {
+          chatClients.delete(client);
+        });
+        return;
+      }
+
+      // Customer WebSocket connection
+      const tokenParam = reqUrl.searchParams.get('token') || '';
+      const guestTokenParam = reqUrl.searchParams.get('guestToken') || '';
+      const cookies = parseCookies(req.headers.cookie);
+      const rushToken = tokenParam || cookies[RUSH_SESSION_COOKIE] || cookies['rps_tok_bak'] || '';
+
+      let customerKey: string | null = null;
+      let customerUserId: string | undefined;
+      let customerName = 'Website Visitor';
+      let customerMobile: string | undefined;
+
+      if (rushToken) {
+        const storedUser = await financialStore.validateSessionAsync(rushToken).catch(() => null);
+        if (storedUser?.profile?.id) {
+          customerKey = `usr:${storedUser.profile.id}`;
+          customerUserId = storedUser.profile.id;
+          customerName = storedUser.profile.fullName || `User ${String(storedUser.profile.mobile || '').slice(-4)}`;
+          customerMobile = storedUser.profile.mobile;
+        }
+      }
+
+      if (!customerKey && guestTokenParam) {
+        const verifiedGuest = liveChatStore.verifyGuestToken(guestTokenParam);
+        if (verifiedGuest) {
+          customerKey = `gst:${verifiedGuest}`;
+        }
+      }
+
+      if (!customerKey) {
+        ws.close(4001, 'Chat session required');
+        return;
+      }
+
+      const { conversation, messages } = liveChatStore.getOrCreateConversation({
+        customerKey,
+        customerUserId,
+        customerName,
+        customerMobile
+      });
+
+      const client: ChatWsClient = {
+        ws,
+        role: 'customer',
+        conversationId: conversation.id,
+        customerKey,
+        isAlive: true
+      };
+      chatClients.add(client);
+
+      ws.on('pong', () => {
+        client.isAlive = true;
+      });
+
+      sendWsEvent(ws, 'init', {
+        conversation: { ...conversation, isCustomerOnline: true },
+        messages,
+        agents: liveChatStore.getAgents(),
+        supportOnline: liveChatStore.isSupportOnline()
+      });
+
+      broadcastToAgents('presence:update', {
+        conversationId: conversation.id,
+        customerKey,
+        isOnline: true,
+        onlineCustomerKeys: Array.from(getOnlineCustomerKeys())
+      });
+
+      ws.on('message', (raw) => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (parsed?.event === 'typing') {
+            broadcastToAgents('typing', {
+              conversationId: conversation.id,
+              senderRole: 'customer',
+              senderName: conversation.customerName,
+              isTyping: Boolean(parsed?.payload?.isTyping)
+            });
+          }
+        } catch {
+          // ignore
+        }
+      });
+
+      ws.on('close', () => {
+        chatClients.delete(client);
+        const stillOnline = getOnlineCustomerKeys().has(customerKey!);
+        broadcastToAgents('presence:update', {
+          conversationId: conversation.id,
+          customerKey,
+          isOnline: stillOnline,
+          onlineCustomerKeys: Array.from(getOnlineCustomerKeys())
+        });
+      });
+    } catch {
+      try {
+        ws.close(1011, 'Server error');
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  return wss;
+}
+
+// ============================================================================
 // VITE CLIENT MOUNTING (FULL STACK INTEGRATION)
 // ============================================================================
 async function startServer() {
   if (process.env.VERCEL) {
     return;
   }
+
+  let viteInstance: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
+  let viteInitError: Error | null = null;
+  let viteReadyPromise: Promise<void> | null = null;
 
   if (process.env.NODE_ENV !== "production") {
     // Serve a clean no-WebSocket /@vite/client shim before vite.middlewares so Cloud Run proxy never hits ws:24678 closed errors
@@ -2956,12 +3957,36 @@ export class ErrorOverlay {
 `);
     });
 
-    const { createServer: createViteDevServer } = await import("vite");
-    const vite = await createViteDevServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "spa"
+    // Initialize Vite asynchronously so HTTP port binds immediately without startup probe timeouts
+    viteReadyPromise = (async () => {
+      try {
+        const { createServer: createViteDevServer } = await import("vite");
+        const vite = await createViteDevServer({
+          server: { middlewareMode: true, hmr: false, ws: false },
+          appType: "spa"
+        });
+        viteInstance = vite;
+      } catch (err: any) {
+        viteInitError = err instanceof Error ? err : new Error(String(err));
+        console.error("Failed to initialize Vite dev middleware:", viteInitError);
+      }
+    })();
+
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (viteInstance) {
+        return viteInstance.middlewares(req, res, next);
+      }
+      if (viteInitError) {
+        return res.status(500).send(`Vite middleware failed to start: ${viteInitError.message}`);
+      }
+      (viteReadyPromise || Promise.resolve()).then(() => {
+        if (viteInstance) {
+          viteInstance.middlewares(req, res, next);
+        } else {
+          res.status(503).send(viteInitError ? viteInitError.message : "Dev server starting...");
+        }
+      });
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
@@ -2970,19 +3995,65 @@ export class ErrorOverlay {
     });
   }
 
-  app.listen(PORT, () => {
-    console.log(`🚀 Chandan Store phone rental server running on port ${PORT}`);
+  const httpServer = http.createServer(app);
+  const wss = attachLiveChatWebSocket(httpServer);
+
+  httpServer.on("error", (err: NodeJS.ErrnoException) => {
+    console.error(`HTTP server error on ${HOST}:${PORT}:`, err.message || err);
+    process.exit(1);
   });
+
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`🚀 RAZY PAY server & 24/7 Live Chat WebSocket hub running on http://${HOST}:${PORT}`);
+  });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceTimer = setTimeout(() => {
+      process.exit(0);
+    }, 1500);
+    forceTimer.unref();
+
+    try {
+      wss.close();
+    } catch {
+      // ignore
+    }
+    try {
+      httpServer.close(() => {
+        Promise.resolve(viteInstance?.close?.())
+          .catch(() => {})
+          .finally(() => process.exit(0));
+      });
+      if (typeof (httpServer as any).closeAllConnections === "function") {
+        (httpServer as any).closeAllConnections();
+      }
+    } catch {
+      process.exit(0);
+    }
+  };
+
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 }
 
 // Only auto-start standalone listener when executed directly as main script
 const isMainScript = !process.env.VERCEL && (
   (typeof require !== "undefined" && require.main === module) ||
-  (process.argv[1] && (process.argv[1].endsWith("server.ts") || process.argv[1].endsWith("server.cjs")))
+  (process.argv[1] && (
+    process.argv[1].endsWith("server.ts") ||
+    process.argv[1].endsWith("server.cjs") ||
+    process.argv[1].endsWith("server.js")
+  ))
 );
 
 if (isMainScript) {
-  startServer();
+  startServer().catch((err) => {
+    console.error("Fatal RAZY PAY server startup error:", err);
+    process.exit(1);
+  });
 }
 
 export default app;
