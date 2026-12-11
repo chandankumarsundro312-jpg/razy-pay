@@ -465,6 +465,10 @@ export function App() {
           setRushAuthMode('register');
           setRushAuthOpen(true);
         }
+      } else if (!rushApi.getToken() && !rushApi.getStoredUser() && isRunningInWebViewOrApp()) {
+        // Inside Android APK without an active session: show Login directly
+        setRushAuthMode('login');
+        setRushAuthOpen(true);
       }
 
       return () => {

@@ -4148,6 +4148,19 @@ export class ErrorOverlay {
 `);
     });
 
+    // Detect Android APK WebView via X-Requested-With header (excluding regular browsers & social in-app browsers)
+    const NON_APK_REQUESTED_WITH =
+      /^(xmlhttprequest|com\.android\.chrome|com\.chrome\.|org\.mozilla\.|com\.sec\.android\.app\.sbrowser|com\.opera\.|com\.microsoft\.emmx|com\.brave\.browser|com\.ucmobile\.|com\.mi\.globalbrowser|com\.android\.browser|com\.vivo\.browser|com\.heytap\.browser|com\.google\.android\.googlequicksearchbox|com\.whatsapp|org\.telegram\.|com\.facebook\.|com\.instagram\.|com\.twitter\.|com\.snapchat\.)/i;
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method === "GET" && !req.path.startsWith("/api/")) {
+        const xrw = String(req.headers["x-requested-with"] || "").trim();
+        if (xrw && xrw.includes(".") && !NON_APK_REQUESTED_WITH.test(xrw)) {
+          res.append("Set-Cookie", "razypay_is_apk=1; Path=/; Max-Age=86400; SameSite=Lax");
+        }
+      }
+      next();
+    });
+
     // Initialize Vite asynchronously so HTTP port binds immediately without startup probe timeouts
     viteReadyPromise = (async () => {
       try {
@@ -4179,6 +4192,17 @@ export class ErrorOverlay {
       });
     });
   } else {
+    const NON_APK_REQUESTED_WITH_PROD =
+      /^(xmlhttprequest|com\.android\.chrome|com\.chrome\.|org\.mozilla\.|com\.sec\.android\.app\.sbrowser|com\.opera\.|com\.microsoft\.emmx|com\.brave\.browser|com\.ucmobile\.|com\.mi\.globalbrowser|com\.android\.browser|com\.vivo\.browser|com\.heytap\.browser|com\.google\.android\.googlequicksearchbox|com\.whatsapp|org\.telegram\.|com\.facebook\.|com\.instagram\.|com\.twitter\.|com\.snapchat\.)/i;
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method === "GET" && !req.path.startsWith("/api/")) {
+        const xrw = String(req.headers["x-requested-with"] || "").trim();
+        if (xrw && xrw.includes(".") && !NON_APK_REQUESTED_WITH_PROD.test(xrw)) {
+          res.append("Set-Cookie", "razypay_is_apk=1; Path=/; Max-Age=86400; SameSite=Lax");
+        }
+      }
+      next();
+    });
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
     app.get("*", (_req, res) => {

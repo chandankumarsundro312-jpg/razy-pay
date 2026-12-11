@@ -295,18 +295,18 @@ export const RushLanding: React.FC<RushLandingProps> = ({
               <div className="flex flex-col items-center justify-center gap-3 pt-2 max-w-sm mx-auto w-full">
                 <button
                   type="button"
-                  onClick={onOpenRegister}
-                  className="w-full py-4 px-6 rounded-2xl bg-slate-900/90 hover:bg-slate-800 text-emerald-300 font-black text-sm uppercase tracking-wider shadow-xl shadow-slate-950/50 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-emerald-500/40"
-                >
-                  <span>REGISTER</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
                   onClick={onOpenLogin}
                   className="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-sm uppercase tracking-wider shadow-xl shadow-blue-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-white/20"
                 >
                   <span>LOGIN</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenRegister}
+                  className="w-full py-4 px-6 rounded-2xl bg-slate-900/90 hover:bg-slate-800 text-emerald-300 font-black text-sm uppercase tracking-wider shadow-xl shadow-slate-950/50 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 border border-emerald-500/40"
+                >
+                  <span>REGISTER</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </div>
@@ -596,16 +596,19 @@ export const RushLanding: React.FC<RushLandingProps> = ({
         </div>
       </main>
 
-      {/* CLEAN QUIET FOOTER (Front-page hidden texts removed per user request) */}
+      {/* CLEAN FOOTER WITH DOWNLOAD CTA (Front page shows Download; Login is inside APK) */}
       <footer className="bg-[#112B78] border-t border-white/15 py-5 px-4 sm:px-6">
         <div className="max-w-4xl mx-auto flex items-center justify-center text-xs text-[#C5DCFF]">
-          <button
-            type="button"
-            onClick={onOpenLogin}
-            className="min-h-[36px] px-3 font-semibold hover:text-white transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF941C] rounded"
+          <a
+            href={apkDownloadUrl}
+            download="RAZY-PAY.apk"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 min-h-[36px] px-4 rounded-full bg-white/10 hover:bg-white/20 text-white font-bold transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF941C]"
           >
-            Login
-          </button>
+            <Download className="w-3.5 h-3.5" />
+            <span>Download App</span>
+          </a>
         </div>
       </footer>
     </div>

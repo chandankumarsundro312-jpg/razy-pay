@@ -381,6 +381,34 @@ export const RushAuthModal: React.FC<RushAuthModalProps> = ({
             />
 
             <div className="p-5 sm:p-6 space-y-4">
+              {/* Prominent Register & Login Page Switcher Tabs */}
+              <div className="grid grid-cols-2 gap-2 p-1.5 rounded-2xl bg-slate-950/90 border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => switchPage('register')}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    isSignUp
+                      ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/25'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                  }`}
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>Register</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchPage('login')}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    !isSignUp
+                      ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/25'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                  }`}
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Login</span>
+                </button>
+              </div>
+
               {error && (
                 <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs space-y-2.5">
                   <div className="flex items-start gap-2.5">
