@@ -40,8 +40,45 @@ const CUSTOMER_MESSAGING_ALLOWED = false;
 const DEMO_CHAT_ENABLED = true;
 const DEMO_AGENT_NAME = 'RAZY PAY Agent Support';
 const DEMO_HISTORY_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours rolling history
-const DEMO_CHAT_STORAGE_KEY = 'razypay_demo_chat_2h_history_v2';
+const DEMO_CHAT_STORAGE_KEY = 'razypay_demo_chat_2h_history_v4';
 const USER_SEND_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes cooldown per user send
+
+const DEMO_SUPPORT_AGENT_NAMES = [
+  'Priya Support',
+  'Laxmi Support',
+  'Anjali Support',
+  'Pooja Support',
+  'Neha Support',
+  'Kavita Support',
+  'Riya Support',
+  'Sneha Support',
+  'Divya Support',
+  'Komal Support',
+  'Shreya Support'
+];
+
+let supportGirlDeck: number[] = [];
+let lastSupportGirlIdx = -1;
+
+function pickNextSupportGirlName(): string {
+  if (supportGirlDeck.length === 0) {
+    supportGirlDeck = DEMO_SUPPORT_AGENT_NAMES.map((_, i) => i);
+    for (let i = supportGirlDeck.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = supportGirlDeck[i];
+      supportGirlDeck[i] = supportGirlDeck[j];
+      supportGirlDeck[j] = tmp;
+    }
+    if (supportGirlDeck.length > 1 && supportGirlDeck[supportGirlDeck.length - 1] === lastSupportGirlIdx) {
+      const first = supportGirlDeck[0];
+      supportGirlDeck[0] = supportGirlDeck[supportGirlDeck.length - 1];
+      supportGirlDeck[supportGirlDeck.length - 1] = first;
+    }
+  }
+  const nextIdx = supportGirlDeck.pop() ?? 0;
+  lastSupportGirlIdx = nextIdx;
+  return DEMO_SUPPORT_AGENT_NAMES[nextIdx];
+}
 
 const DEMO_MEMBER_NAMES = [
   'Rahul Verma',
@@ -63,16 +100,87 @@ const DEMO_MEMBER_NAMES = [
   'Vivek Chauhan',
   'Ashish Dubey',
   'Gaurav Sinha',
-  'Mohit Agarwal'
+  'Mohit Agarwal',
+  'Ajay Rajbhar',
+  'Sumit Nishad',
+  'Ravi Kashyap',
+  'Tarun Saxena',
+  'Arjun Rathore',
+  'Nikhil Pandey',
+  'Sachin Dubey',
+  'Kunal Verma',
+  'Akash Bind',
+  'Dinesh Mahto'
 ];
 
-const DEMO_AGENT_REPLIES = [
-  (code: string) => `Received! Refer code ${code} has been prioritized for fast sell processing ✅`,
-  (code: string) => `Thank you! We have verified refer code ${code} — your sell order is moving on priority ⚡`,
-  (code: string) => `Got it! Refer code ${code} is queued in fast-track settlement. Please stay online 👍`,
-  (code: string) => `Noted! Team is processing sell requests under refer code ${code} swiftly ✅`,
-  (code: string) => `Confirmed for ${code}! Fast sell priority has been activated for your account 🚀`
+const DEMO_AGENT_REPLIES: Array<(code: string) => string> = [
+  (code) => `Code ${code} mil gaya hai, aapka sell request fast-track desk pe forward kar diya gaya hai ✅`,
+  (code) => `Thanks! We checked ${code} and moved your payout to the express settlement queue ⚡`,
+  (code) => `Noted for ${code}. Payout team is reviewing your sell order right now, please stay active.`,
+  (code) => `Verified ${code} successfully — your UPI settlement slot is locked for quick release 👍`,
+  (code) => `Hi! Your refer code ${code} is active and tagged for priority sell clearance.`,
+  (code) => `Done! ${code} has been added to the instant payout batch. Expect an update shortly.`,
+  (code) => `Appreciate your patience! Code ${code} is now under active processing with our settlement officer.`,
+  (code) => `Checked ${code} in our system — everything looks good, pushing your sell order forward ✅`,
+  (code) => `Hello! We have flagged ${code} for quicker turnaround. Keep your UPI app notifications on.`,
+  (code) => `Your request under ${code} is confirmed. Our payout desk is handling it on priority now.`,
+  (code) => `All set for ${code}! Fast sell verification completed, settlement will reflect soon.`,
+  (code) => `Received ${code}. Assigned directly to our live payout agent for speedy clearance 🚀`,
+  (code) => `Aapka code ${code} verify ho gaya hai, settlement process fast mode mein chal raha hai.`,
+  (code) => `Thank you for sharing ${code}. We have bumped your sell ticket to the front of the line.`,
+  (code) => `Confirmed! Account linked with ${code} is cleared for rapid sell execution ✅`,
+  (code) => `Got your code ${code}. Our UPI rail is clear right now — processing your sell request next.`,
+  (code) => `We have logged ${code} under urgent sell assistance. Please allow a few moments.`,
+  (code) => `Great, ${code} matched our active member list. Speeding up your pending sell payout ⚡`,
+  (code) => `Noted! ${code} is in the current payout cycle. No further action needed from your side.`,
+  (code) => `Thanks for reaching out! Code ${code} has been escalated to the senior settlement desk.`,
+  (code) => `Sir, ${code} check kar liya hai — aapka sell order abhi priority queue mein hai 👍`,
+  (code) => `Code ${code} acknowledged. Running final balance check before releasing your payout.`,
+  (code) => `Your sell priority request for ${code} is approved. Settlement desk is on it now.`,
+  (code) => `Checked and approved for ${code}! You will see status movement on your dashboard shortly.`,
+  (code) => `Hello! ${code} is verified and queued for fast UPI payout dispatch.`,
+  (code) => `Thank you! Our team picked up ${code} and initiated rapid verification ✅`,
+  (code) => `We see your active profile for ${code}. Prioritizing your sell clearance right away.`,
+  (code) => `Code ${code} received on the live desk — fast-track release has been triggered.`,
+  (code) => `Everything is in order for ${code}. Payout operator is finalizing your request now.`,
+  (code) => `Ji bilkul, ${code} ko priority list mein daal diya hai. Jaldi complete ho jayega ✅`,
+  (code) => `Thanks! We matched ${code} and assigned an express settlement slot for your account.`,
+  (code) => `Your code ${code} is confirmed. Sit tight while our team completes the quick transfer.`,
+  (code) => `Live desk update for ${code}: verification passed, moving straight to payout release ⚡`,
+  (code) => `Acknowledged ${code}. Your sell request has been highlighted for immediate attention.`,
+  (code) => `Good news — ${code} passed automated checks and is now with the instant payout desk.`,
+  (code) => `We have tagged ${code} as priority. Please keep an eye on your registered UPI account.`,
+  (code) => `Copy that! Handling ${code} right now to ensure quick sell completion 👍`,
+  (code) => `Code ${code} is live on our board. Expect swift confirmation from the payout team.`,
+  (code) => `Verified! ${code} is queued in the next fast-release batch starting momentarily.`,
+  (code) => `Thanks for confirming ${code}. Your sell order is being expedited by our support desk ✅`,
+  (code) => `Hi there! ${code} has been picked up — fast sell processing is already underway.`,
+  (code) => `Noted with thanks! Refer code ${code} is prioritized for smooth and quick settlement.`
 ];
+
+let replyDeck: number[] = [];
+let lastReplyIdx = -1;
+
+function pickNextUniqueAgentReply(code: string): string {
+  if (replyDeck.length === 0) {
+    replyDeck = DEMO_AGENT_REPLIES.map((_, i) => i);
+    for (let i = replyDeck.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = replyDeck[i];
+      replyDeck[i] = replyDeck[j];
+      replyDeck[j] = tmp;
+    }
+    // Prevent boundary repeat when reshuffling
+    if (replyDeck.length > 1 && replyDeck[replyDeck.length - 1] === lastReplyIdx) {
+      const first = replyDeck[0];
+      replyDeck[0] = replyDeck[replyDeck.length - 1];
+      replyDeck[replyDeck.length - 1] = first;
+    }
+  }
+  const nextIdx = replyDeck.pop() ?? 0;
+  lastReplyIdx = nextIdx;
+  return DEMO_AGENT_REPLIES[nextIdx](code);
+}
 
 function generateDemoReferCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -108,7 +216,7 @@ function generateDemoPairsInRange(
   while (cursor < endMs - 25_000) {
     const memberName = DEMO_MEMBER_NAMES[idx % DEMO_MEMBER_NAMES.length];
     const demoCode = generateDemoReferCode();
-    const replyFn = DEMO_AGENT_REPLIES[idx % DEMO_AGENT_REPLIES.length];
+    const replyBody = pickNextUniqueAgentReply(demoCode);
     const replyDelayMs = 14_000 + ((idx * 7919) % 24_000); // 14s - 38s
     const replyTs = Math.min(cursor + replyDelayMs, endMs - 5_000);
 
@@ -128,8 +236,8 @@ function generateDemoPairsInRange(
       id: `demo_hist_a_${replyTs}_${idx}`,
       conversationId: 'demo_chat',
       senderRole: 'agent',
-      senderName: agentName,
-      body: replyFn(demoCode),
+      senderName: pickNextSupportGirlName() || agentName,
+      body: replyBody,
       attachments: [],
       deliveryStatus: 'read',
       createdAt: new Date(replyTs).toISOString(),
@@ -201,6 +309,7 @@ function hydrateTwoHourDemoHistory(agentName = DEMO_AGENT_NAME): ChatMessage[] {
 
 interface LiveSupportChatWidgetProps {
   currentUser: UserProfile | null;
+  walletAvailablePaise?: number;
 }
 
 const QUICK_EMOJIS = [
@@ -270,7 +379,10 @@ function getHourlyTotalMemberCount(): number {
   return TOTAL_MEMBERS_BASE;
 }
 
-export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ currentUser }) => {
+export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({
+  currentUser,
+  walletAvailablePaise = 0
+}) => {
   const [isOpen, setIsOpen] = useState(false);
 
   // Real Live Support state (persisted across close/reopen & page reloads)
@@ -619,25 +731,24 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
 
         setDemoFeedMessages((prev) => pruneDemoToTwoHours([...prev, memberMsg]));
 
-        // Show agent typing briefly, then send RAZY PAY Agent Support reply
+        // Show support agent typing briefly, then send reply from one of the 11 support agents
+        const respondingGirlName = pickNextSupportGirlName();
         typingStartTimer = setTimeout(() => {
           if (cancelled) return;
           if (isOpenRef.current) {
-            setAgentTypingName(DEMO_AGENT_NAME);
+            setAgentTypingName(respondingGirlName);
           }
 
           agentReplyTimer = setTimeout(() => {
             if (cancelled) return;
             setAgentTypingName(null);
-            const replyFn = DEMO_AGENT_REPLIES[demoReplyIdxRef.current % DEMO_AGENT_REPLIES.length];
-            demoReplyIdxRef.current += 1;
 
             const replyMsg: ChatMessage = {
               id: `demo_agt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
               conversationId: 'demo_chat',
               senderRole: 'agent',
-              senderName: DEMO_AGENT_NAME,
-              body: replyFn(demoCode),
+              senderName: respondingGirlName,
+              body: pickNextUniqueAgentReply(demoCode),
               attachments: [],
               deliveryStatus: 'read',
               createdAt: new Date().toISOString(),
@@ -670,9 +781,17 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
     };
   }, []);
 
-  // User clicks Send for their own preset referral code message -> sends immediately, starts 5-min timer, triggers agent reply
+  // User clicks Send for their own preset referral code message -> requires balance > ₹200, starts 5-min timer, triggers agent reply
   const handleSendPresetReferralMessage = () => {
     if (cooldownRemainingSec > 0) return;
+
+    const availableInr = Number(walletAvailablePaise || 0) / 100;
+    if (availableInr <= 200) {
+      setUploadError('Low balance cannot sell fast');
+      return;
+    }
+
+    setUploadError(null);
 
     const cooldownUntil = Date.now() + USER_SEND_COOLDOWN_MS;
     try {
@@ -697,24 +816,24 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
 
     setDemoFeedMessages((prev) => pruneDemoToTwoHours([...prev, outgoingMsg]));
 
+    const replyingSupportAgent = pickNextSupportGirlName();
+
     const t1 = setTimeout(() => {
       setDemoFeedMessages((prev) =>
         prev.map((m) => (m.id === sentId ? { ...m, deliveryStatus: 'read' } : m))
       );
-      setAgentTypingName(DEMO_AGENT_NAME);
+      setAgentTypingName(replyingSupportAgent);
     }, 600);
 
     const t2 = setTimeout(() => {
       setAgentTypingName(null);
       const replyCode = userRefCode || 'your account';
-      const replyFn = DEMO_AGENT_REPLIES[demoReplyIdxRef.current % DEMO_AGENT_REPLIES.length];
-      demoReplyIdxRef.current += 1;
       const agentReply: ChatMessage = {
         id: `agent_reply_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         conversationId: conversation?.id || 'demo_chat',
         senderRole: 'agent',
-        senderName: DEMO_AGENT_NAME,
-        body: replyFn(replyCode),
+        senderName: replyingSupportAgent,
+        body: pickNextUniqueAgentReply(replyCode),
         attachments: [],
         deliveryStatus: 'read',
         createdAt: new Date().toISOString(),
@@ -1124,7 +1243,7 @@ export const LiveSupportChatWidget: React.FC<LiveSupportChatWidgetProps> = ({ cu
                         </span>
                         {isAgentReply && (
                           <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                            Support
+                            Agent
                           </span>
                         )}
                       </div>

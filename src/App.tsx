@@ -1376,7 +1376,12 @@ export function App() {
         )}
 
         {/* 24/7 Floating Live Customer Support Chat (shown only after login) */}
-        {rushUser && <LiveSupportChatWidget currentUser={rushUser} />}
+        {rushUser && (
+          <LiveSupportChatWidget
+            currentUser={rushUser}
+            walletAvailablePaise={rushDashboardData?.wallet?.availablePaise ?? 0}
+          />
+        )}
 
         {/* Secure Comprehensive RazyPay Admin Dashboard Portal */}
         {isAdminOpen && (

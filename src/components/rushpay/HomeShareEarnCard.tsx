@@ -10,6 +10,7 @@ import {
   MessageCircle,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
   Gift
 } from 'lucide-react';
 import { UserProfile, ShareEarnSummary, ShareEventRecord } from '../../types/rushpay';
@@ -79,6 +80,7 @@ export const HomeShareEarnCard: React.FC<HomeShareEarnCardProps> = ({
   const [summary, setSummary] = useState<ShareEarnSummary | null>(initialShareEarn || null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(false);
   const [historyExpanded, setHistoryExpanded] = useState(true);
 
   useEffect(() => {
@@ -163,42 +165,72 @@ export const HomeShareEarnCard: React.FC<HomeShareEarnCardProps> = ({
     rushApi.prepareShareLink(deviceId).catch(() => {});
   };
 
+  const handleToggleExpand = () => {
+    setIsExpanded((prev) => {
+      const next = !prev;
+      if (next) {
+        fetchLatestStats(false);
+      }
+      return next;
+    });
+  };
+
   return (
     <section
       aria-label="Share and Earn"
-      className="rounded-3xl bg-slate-900/90 border border-slate-800 p-5 shadow-xl space-y-4"
+      className="rounded-2xl sm:rounded-3xl bg-slate-900/90 border border-slate-800 shadow-lg shadow-black/20 overflow-hidden transition-all"
     >
-      {/* Header */}
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
+      {/* Compact Header Trigger Row with Arrow */}
+      <button
+        type="button"
+        onClick={handleToggleExpand}
+        aria-expanded={isExpanded}
+        className="w-full min-h-[64px] px-4 sm:px-5 py-3.5 hover:bg-slate-900 flex items-center justify-between gap-3.5 text-left transition-all active:scale-[0.99] cursor-pointer"
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
           <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500/20 to-blue-600/25 border border-emerald-500/30 flex items-center justify-center shrink-0">
             <Share2 className="w-5 h-5 text-emerald-400" />
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-base sm:text-lg font-black text-white tracking-tight">
+              <h3 className="text-sm sm:text-base font-black text-white tracking-tight">
                 Share &amp; Earn
               </h3>
               <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                 ₹1 / Verified Share
               </span>
             </div>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Share your unique link and earn ₹1 for every server-verified share.
+            <p className="text-xs text-slate-400 mt-0.5 truncate">
+              {totalVerifiedShares > 0
+                ? `${totalVerifiedShares} Verified • ₹${totalEarnedInr} Earned`
+                : 'Share your unique link and earn ₹1 per verified share'}
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => fetchLatestStats(true)}
-          disabled={isRefreshing}
-          aria-label="Refresh Share & Earn stats"
-          className="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white transition-colors shrink-0 cursor-pointer disabled:opacity-60"
-        >
-          <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-emerald-400' : ''}`} />
-        </button>
-      </div>
+        <div className="w-9 h-9 rounded-full bg-slate-800/80 flex items-center justify-center text-slate-300 shrink-0 transition-transform duration-200">
+          <ChevronRight className={`w-4 h-4 transition-transform duration-200 ${isExpanded ? 'rotate-90 text-emerald-400' : ''}`} />
+        </div>
+      </button>
+
+      {/* Full Share & Earn Panel (Opens on Tap) */}
+      {isExpanded && (
+        <div className="px-4 sm:px-5 pb-5 pt-3 border-t border-slate-800/80 space-y-4 animate-in fade-in duration-200">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              Your Share Dashboard
+            </span>
+            <button
+              type="button"
+              onClick={() => fetchLatestStats(true)}
+              disabled={isRefreshing}
+              aria-label="Refresh Share & Earn stats"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-300 hover:text-white transition-colors shrink-0 cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-emerald-400' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
 
       {/* KPI Metrics: Total Verified Shares + Total Earned Rewards */}
       <div className="grid grid-cols-2 gap-3">
@@ -399,6 +431,8 @@ export const HomeShareEarnCard: React.FC<HomeShareEarnCardProps> = ({
           </div>
         )}
       </div>
+        </div>
+      )}
     </section>
   );
 };

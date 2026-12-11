@@ -2235,7 +2235,7 @@ function resolveApkSource(): { type: 'file'; filePath: string; filename: string 
   const envUrl = (
     process.env.APK_DOWNLOAD_URL ||
     process.env.RAZY_APK_URL ||
-    'https://github.com/chandankumarsundro312-jpg/RAZY---PAY-/raw/refs/heads/main/app-release%20(1).apk'
+    'https://github.com/razypay969/RAZYPAY.-/raw/refs/heads/main/app-release.apk'
   ).trim();
   if (envUrl) {
     try {

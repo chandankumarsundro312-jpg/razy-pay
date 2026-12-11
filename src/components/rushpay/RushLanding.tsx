@@ -16,7 +16,7 @@ import { isRunningInWebViewOrApp } from '../../utils/device';
 import heroTasksIllustration from '../../assets/images/hero_tasks_earning_3d_1796524967445.jpg';
 
 const DEFAULT_APK_DOWNLOAD_LINK =
-  'https://github.com/chandankumarsundro312-jpg/RAZY---PAY-/raw/refs/heads/main/app-release%20(1).apk';
+  'https://github.com/razypay969/RAZYPAY.-/raw/refs/heads/main/app-release.apk';
 
 function getIncomingInviteCode(): { code: string; fromLink: boolean } {
   if (typeof window === 'undefined') return { code: '', fromLink: false };
