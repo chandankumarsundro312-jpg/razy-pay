@@ -47,12 +47,13 @@ import {
 } from './lib/firestoreService';
 import { saveUserToSupabase, isSupabaseConfigured } from './lib/supabase';
 import { RushLanding } from './components/rushpay/RushLanding';
-import { RushDashboard } from './components/rushpay/RushDashboard';
+import { DmapayDashboard } from './components/dmapay/DmapayDashboard';
 import { getOrCreateVisitorDeviceId } from './components/rushpay/HomeShareEarnCard';
 import { RushAuthModal } from './components/rushpay/RushAuthModal';
 import { RazyPayAdminDashboard } from './components/rushpay/RazyPayAdminDashboard';
 import { LiveSupportChatWidget } from './components/rushpay/LiveSupportChatWidget';
 import { rushApi } from './utils/rushApi';
+import { DmapayLogo } from './components/dmapay/DmapayLogo';
 import { isRunningInWebViewOrApp } from './utils/device';
 import {
   UserProfile,
@@ -66,7 +67,11 @@ import {
   TaskProgressStatus,
   DailyLoginStatus,
   UnifiedOrderRecord,
-  ShareEarnSummary
+  ShareEarnSummary,
+  TeamDashboardSummary,
+  ITokenTransferRecord,
+  NotificationRecord,
+  PromoBannerItem
 } from './types/rushpay';
 import {
   Smartphone,
@@ -150,6 +155,12 @@ export function App() {
       totalEarnedPaise: number;
       referrals: any[];
     };
+    teamSummary?: TeamDashboardSummary;
+    transfers?: ITokenTransferRecord[];
+    announcements?: NotificationRecord[];
+    banners?: PromoBannerItem[];
+    todayProfitPaise?: number;
+    rewardPercent?: number;
     rates: ExchangeRateConfig;
     config: RushPayPlatformConfig;
   } | null>(() => rushApi.getCachedDashboard());
@@ -163,34 +174,40 @@ export function App() {
   }>({
     rates: {
       id: 'INR_STABLE_V1',
-      pair: 'INR / PAY UNIT',
+      pair: 'INR / ITOKEN',
       buyRate: 1.0,
-      sellRate: 0.995,
-      buyFeePercent: 0.5,
-      sellFeePercent: 0.75,
-      minBuyInr: 100,
-      maxBuyInr: 500000,
-      minSellInr: 500,
-      maxSellInr: 200000,
+      sellRate: 1.0,
+      buyFeePercent: 0,
+      sellFeePercent: 0,
+      minBuyInr: 200,
+      maxBuyInr: 100000,
+      minSellInr: 200,
+      maxSellInr: 100000,
       lastUpdated: new Date().toISOString(),
       updatedBy: 'System Auto-Engine'
     },
     config: {
-      brandName: 'RAZY PAY',
-      tagline: 'High-Performance Financial Operating System & Verified INR Settlement',
-      supportEmail: 'support@razypay.network',
+      brandName: 'DMAPAY',
+      tagline: 'Modern Mobile-First Fintech & Verified IToken Settlement Platform',
+      supportEmail: 'support@dmapay.in',
       supportPhone: '+91 9572918366',
-      telegramSupportUrl: 'https://t.me/RAZYPAYCUSTOMER',
-      minDepositInr: 100,
-      maxDepositInr: 500000,
-      minWithdrawInr: 500,
-      maxWithdrawInr: 200000,
-      defaultBuyFeePercent: 0.5,
-      defaultSellFeePercent: 0.75,
+      telegramSupportUrl: 'https://t.me/DMAPAYSUPPORT',
+      minDepositInr: 200,
+      maxDepositInr: 100000,
+      minWithdrawInr: 200,
+      maxWithdrawInr: 100000,
+      defaultBuyFeePercent: 0,
+      defaultSellFeePercent: 0,
       referralRewardPaise: 0,
-      referralDepositBonusPercent: 3,
+      referralDepositBonusPercent: 0.3,
+      buyRewardPercent: 5.6,
+      usdtRateInr: 92,
+      teamLevel1Percent: 0.3,
+      teamLevel2Percent: 0.2,
+      teamLevel3Percent: 0.1,
       depositUpiId: 'razypy@ptyes',
-      merchantName: 'Razy Pay Global Services',
+      merchantName: 'DMAPAY Financial Services',
+      logoUrl: '/assets/aistudio/IMG_20261213_095136_582_3926a478.jpg',
       isMaintenanceMode: false
     }
   });
@@ -296,6 +313,9 @@ export function App() {
           }
         }
 
+        if (!d || !d.profile || !d.wallet) {
+          throw new Error('Incomplete dashboard response from server');
+        }
         setRushDashboardData(d);
         setRushUser(d.profile);
 
@@ -435,7 +455,7 @@ export function App() {
               ? 'copy_link'
               : 'direct_link';
 
-          const sessionVerifyKey = `razypay_share_verified_${cleanedRef}`;
+          const sessionVerifyKey = `dmapay_share_verified_${cleanedRef}`;
           const alreadyAttemptedInSession = sessionStorage.getItem(sessionVerifyKey);
           if (!alreadyAttemptedInSession) {
             const visitStartMs = Date.now();
@@ -489,6 +509,43 @@ export function App() {
       window.removeEventListener('online', handleAppResume);
     };
   }, [loadRushData]);
+
+  // Verify gateway order status automatically when redirected back from Payment Gateway checkout
+  const handledGatewayReturnRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!rushUser) return;
+    try {
+      const url = new URL(window.location.href);
+      const paymentParam = url.searchParams.get('payment');
+      const orderIdParam = url.searchParams.get('orderId');
+      if (!orderIdParam || !paymentParam) return;
+      if (handledGatewayReturnRef.current === orderIdParam) return;
+      handledGatewayReturnRef.current = orderIdParam;
+
+      rushApi
+        .checkOrderGatewayStatus(orderIdParam)
+        .then(async (res) => {
+          await loadRushData();
+          if (res.isPaid || res.autoApproved || res.order?.status === 'approved') {
+            showToast('Payment verified and IToken credited!');
+          } else {
+            showToast(res.message || `Order ${orderIdParam} status synced.`);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          try {
+            url.searchParams.delete('payment');
+            url.searchParams.delete('orderId');
+            window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+          } catch {
+            // ignore
+          }
+        });
+    } catch {
+      // ignore
+    }
+  }, [rushUser, loadRushData]);
 
   // Shopping Cart state with localStorage persistence
   const [cartItems, setCartItems] = useState<CartItem[]>(() => {
@@ -1299,19 +1356,27 @@ export function App() {
   const featuredPhones = phones.filter((p) => p.featured && p.approvalStatus === 'approved');
 
   // ========================================================================
-  // VIEW SWITCH: RUSHPAY FINANCIAL PLATFORM (EXCLUSIVE APPLICATION VIEW)
+  // VIEW SWITCH: DMAPAY FINANCIAL PLATFORM (PRIMARY EXPERIENCE)
   // ========================================================================
   if (currentAppView === 'rushpay') {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+      <div className="min-h-screen bg-[#F5F6FA] text-[#172033] flex flex-col font-sans">
+        {/* Global DMAPAY Toast Banner */}
+        {toast && (
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] px-4 py-2.5 rounded-xl bg-[#172033] text-white text-xs font-bold shadow-xl flex items-center gap-2 max-w-[90vw]">
+            <CheckCircle2 className="w-4 h-4 text-[#1689DC] shrink-0" />
+            <span className="truncate">{toast}</span>
+          </div>
+        )}
+
         {/* Dashboard, Restoring Splash, or Landing based on session */}
-        {rushUser && rushDashboardData ? (
-          <RushDashboard
+        {rushUser && rushDashboardData?.profile && rushDashboardData?.wallet ? (
+          <DmapayDashboard
             profile={rushDashboardData.profile}
             wallet={rushDashboardData.wallet}
-            recentOrders={rushDashboardData.recentOrders}
-            recentWithdrawals={rushDashboardData.recentWithdrawals}
-            recentLedger={rushDashboardData.recentLedger}
+            recentOrders={rushDashboardData.recentOrders || []}
+            recentWithdrawals={rushDashboardData.recentWithdrawals || []}
+            recentLedger={rushDashboardData.recentLedger || []}
             orderRewards={rushDashboardData.orderRewards}
             taskProgress={rushDashboardData.taskProgress}
             dailyLogin={rushDashboardData.dailyLogin}
@@ -1320,7 +1385,13 @@ export function App() {
             rates={rushDashboardData.rates}
             config={rushDashboardData.config}
             teamStats={rushDashboardData.teamStats}
-            onRefreshData={() => loadRushData()}
+            teamSummary={rushDashboardData.teamSummary}
+            transfers={rushDashboardData.transfers || []}
+            announcements={rushDashboardData.announcements || []}
+            banners={rushDashboardData.banners || []}
+            todayProfitPaise={rushDashboardData.todayProfitPaise}
+            rewardPercent={rushDashboardData.rewardPercent}
+            onRefreshData={loadRushData}
             onOpenAdmin={() => {
               setIsAdminLoggedIn(true);
               setIsAdminOpen(true);
@@ -1331,13 +1402,14 @@ export function App() {
               pendingVerifierRef.current = undefined;
               setRushUser(null);
               setRushDashboardData(null);
-              showToast('Logged out of RAZY PAY');
+              showToast('Logged out of DMAPAY');
             }}
           />
         ) : isRestoringSession ? (
-          <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center gap-3 text-slate-300">
-            <div className="w-10 h-10 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
-            <p className="text-sm font-semibold tracking-wide text-slate-400">Restoring your session...</p>
+          <div className="min-h-screen bg-[#F5F6FA] flex flex-col items-center justify-center gap-3 text-[#172033]">
+            <DmapayLogo src={rushPublicInfo.config?.logoUrl} size="lg" />
+            <div className="w-8 h-8 rounded-full border-2 border-[#1689DC] border-t-transparent animate-spin" />
+            <p className="text-sm font-semibold tracking-wide text-[#9299A5]">Restoring your DMAPAY session...</p>
           </div>
         ) : (
           <RushLanding
@@ -1374,20 +1446,23 @@ export function App() {
                 syncAllUserDataToFirestore(loginRes.dashboardData, loginRes.syncVerifier).catch(() => {});
               }
               loadRushData();
-              showToast(`Welcome to RAZY PAY, ${user.fullName}!`);
+              showToast(`Welcome to DMAPAY, ${user.fullName}!`);
             }}
           />
         )}
 
-        {/* 24/7 Floating Live Customer Support Chat (shown only after login) */}
-        {rushUser && (
+        {/* Floating Circular Customer Support Headset Button on Every Page */}
+        {!isAdminOpen && (
           <LiveSupportChatWidget
             currentUser={rushUser}
             walletAvailablePaise={rushDashboardData?.wallet?.availablePaise ?? 0}
+            telegramSupportUrl={
+              rushDashboardData?.config?.telegramSupportUrl || rushPublicInfo.config?.telegramSupportUrl
+            }
           />
         )}
 
-        {/* Secure Comprehensive RazyPay Admin Dashboard Portal */}
+        {/* Secure Comprehensive DMAPAY Admin Dashboard Portal */}
         {isAdminOpen && (
           <RazyPayAdminDashboard
             onClose={handleModalClose}

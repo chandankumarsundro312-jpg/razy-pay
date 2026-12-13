@@ -99,7 +99,7 @@ export const AdminLiveChatConsole: React.FC<AdminLiveChatConsoleProps> = ({
       agents.find((a) => a.id === selectedAgentId) ||
       agents[0] || {
         id: 'agent_priya',
-        name: 'RAZY PAY Agent Support',
+        name: 'DMAPAY Customer Support',
         roleTitle: 'Senior Support Specialist',
         avatarInitials: 'RP',
         avatarColor: '#2563eb',

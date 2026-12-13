@@ -27,7 +27,14 @@ import {
   ShareEventRecord,
   ShareEarnSummary,
   AdminShareEarnOverview,
-  AdminShareUserSummary
+  AdminShareUserSummary,
+  PromoBannerItem,
+  MarketplaceOrderOffer,
+  ITokenTransferRecord,
+  UserOrderSizePreference,
+  TeamLevelMember,
+  TeamCommissionEntry,
+  TeamDashboardSummary
 } from '../types/rushpay';
 import { serverFirestoreSync, CloudHydrationBundle } from './serverFirestoreSync';
 
@@ -136,44 +143,110 @@ export interface RushPayDatabase {
   >;
   shareEvents?: ShareEventRecord[];
   sharerFingerprints?: Record<string, string[]>;
+  transfers?: ITokenTransferRecord[];
 }
 
+const DEFAULT_PROMO_BANNERS: PromoBannerItem[] = [
+  {
+    id: 'banner_dmapay_welcome',
+    title: 'DMAPAY — Fast, Secure & Simple UPI Settlements',
+    subtitle: 'With just a phone and multiple UPI accounts, earn 5.6% commission on verified IToken orders 24/7.',
+    badgeText: '5.6% COMMISSION',
+    ctaLabel: 'Buy Now',
+    ctaTab: 'buy',
+    accentFrom: '#1689DC',
+    accentTo: '#087ACB',
+    imageUrl: '/assets/aistudio/3189474982514_02277977.jpg',
+    isActive: true,
+    sortOrder: 1,
+    createdAt: '2026-01-01T00:00:00.000Z'
+  },
+  {
+    id: 'banner_dmapay_team',
+    title: 'Invite Friends with Your Referral Link',
+    subtitle: 'Build your network and earn referral rewards (0.3% L1, 0.2% L2, 0.1% L3) on eligible verified buys.',
+    badgeText: 'TEAM REWARDS',
+    ctaLabel: 'Invite Team',
+    ctaTab: 'team',
+    accentFrom: '#087ACB',
+    accentTo: '#0C5EA8',
+    imageUrl: '/assets/aistudio/4189475002988_2149baed.jpg',
+    isActive: true,
+    sortOrder: 2,
+    createdAt: '2026-01-01T00:00:00.000Z'
+  },
+  {
+    id: 'banner_dmapay_upi',
+    title: "India's Best Third-Party Payment for Gaming Platforms",
+    subtitle: 'Orders keep coming, fees keep earning — fast, secure payments with low fees and 24/7 support.',
+    badgeText: 'HIGH VOLUME',
+    ctaLabel: 'Start Buying',
+    ctaTab: 'buy',
+    accentFrom: '#1689DC',
+    accentTo: '#0E6DB8',
+    imageUrl: '/assets/aistudio/1189474550618_9b3d1937.jpg',
+    isActive: true,
+    sortOrder: 3,
+    createdAt: '2026-01-01T00:00:00.000Z'
+  },
+  {
+    id: 'banner_dmapay_telegram',
+    title: 'Want to Start Earning Fees Now?',
+    subtitle: 'Contact our official Telegram account @DAM667_BOT or open Official Service for onboarding.',
+    badgeText: 'OFFICIAL DESK',
+    ctaLabel: 'Contact Support',
+    ctaTab: 'mine',
+    accentFrom: '#087ACB',
+    accentTo: '#0A4E94',
+    imageUrl: '/assets/aistudio/5189474566309_bdf85b60.jpg',
+    isActive: true,
+    sortOrder: 4,
+    createdAt: '2026-01-01T00:00:00.000Z'
+  }
+];
+
 const DEFAULT_CONFIG: RushPayPlatformConfig = {
-  brandName: 'RAZY PAY',
-  tagline: 'High-Performance Financial Operating System & Verified INR Settlement',
-  supportEmail: 'support@razypay.network',
+  brandName: 'DMAPAY',
+  tagline: 'Modern Mobile-First Fintech & Verified IToken Settlement Platform',
+  supportEmail: 'support@dmapay.in',
   supportPhone: '+91 9572918366',
-  telegramSupportUrl: 'https://t.me/RAZYPAYCUSTOMER',
-  minDepositInr: 100,
-  maxDepositInr: 500000,
-  minWithdrawInr: 500,
-  maxWithdrawInr: 200000,
-  defaultBuyFeePercent: 0.5,
-  defaultSellFeePercent: 0.75,
-  referralRewardPaise: 0, // Replaced by 3% of deposit referral bonus
-  referralDepositBonusPercent: 3, // 3% of every approved deposit
+  telegramSupportUrl: 'https://t.me/DAM667_BOT',
+  minDepositInr: 200,
+  maxDepositInr: 100000,
+  minWithdrawInr: 200,
+  maxWithdrawInr: 100000,
+  defaultBuyFeePercent: 0,
+  defaultSellFeePercent: 0,
+  referralRewardPaise: 0,
+  referralDepositBonusPercent: 0.3,
+  buyRewardPercent: 5.6,
+  usdtRateInr: 92,
+  teamLevel1Percent: 0.3,
+  teamLevel2Percent: 0.2,
+  teamLevel3Percent: 0.1,
+  banners: DEFAULT_PROMO_BANNERS,
   depositUpiId: 'razypy@ptyes',
-  merchantName: 'Razy Pay Global Services',
+  merchantName: 'DMAPAY Financial Services',
   isMaintenanceMode: false,
-  logoUrl: '',
-  homepageBanner: 'Instant RP Settlement Active. Safe, Verified, Automated.',
-  announcementBar: 'Official Merchant VPA: razypy@ptyes | Verified NPCI Instant Clearing Rail Active',
-  termsAndConditions: 'All RP transactions are securely authenticated. Instant settlement subject to NPCI network confirmation.',
-  privacyPolicy: 'User identity, bank details and transaction hashes are encrypted using AES-256 and stored securely.',
-  contactAddress: 'Razy Pay Global Services, Financial District, Cyber Towers, Hyderabad 500081'
+  logoUrl: '/assets/aistudio/IMG_20261213_095136_582_3926a478.jpg',
+  homepageBanner: 'Instant IToken Settlement Active. Verified UPI & USDT Rails.',
+  announcementBar: 'Welcome to DMAPAY — Link your verified UPI ID before placing Buy or Sell orders.',
+  termsAndConditions: 'All IToken transactions are securely verified on the server ledger prior to balance crediting.',
+  privacyPolicy: 'User identity, UPI accounts, and transaction hashes are encrypted and protected strictly.',
+  contactAddress: 'DMAPAY Financial Services, Financial District, Hyderabad 500081'
 };
 
 const DEFAULT_RATES: ExchangeRateConfig = {
   id: 'INR_STABLE_V1',
-  pair: 'INR / PAY UNIT',
+  pair: 'INR / ITOKEN',
   buyRate: 1.00,
-  sellRate: 0.995,
-  buyFeePercent: 0.5,
-  sellFeePercent: 0.75,
+  sellRate: 1.00,
+  buyFeePercent: 0,
+  sellFeePercent: 0,
   minBuyInr: 200,
-  maxBuyInr: 500000,
-  minSellInr: 500,
-  maxSellInr: 200000,
+  maxBuyInr: 100000,
+  minSellInr: 200,
+  maxSellInr: 100000,
   lastUpdated: new Date().toISOString(),
   updatedBy: 'System Auto-Engine'
 };
@@ -647,7 +720,12 @@ export class FinancialStore {
     const notifIds = new Set((this.db.notifications || []).map((n) => n.id));
     for (const cn of bundle.notifications || []) {
       if (!cn?.id || notifIds.has(cn.id)) continue;
-      this.db.notifications.push(cn as NotificationRecord);
+      if (cn.id === 'notif_init_01' || String(cn.title || '').includes('Welcome to Razy Pay v3.0')) continue;
+      const sanitizedNotif =
+        cn.id === 'notif_1795943516226_ecc1e6' && cn.message === '9% commission active now'
+          ? { ...cn, message: '5.6% commission active now' }
+          : cn;
+      this.db.notifications.push(sanitizedNotif as NotificationRecord);
       notifIds.add(cn.id);
       mergedCount++;
     }
@@ -968,6 +1046,45 @@ export class FinancialStore {
 
   private parseDbRaw(raw: string): RushPayDatabase {
     const parsed = JSON.parse(raw);
+    const mergedConfig: RushPayPlatformConfig = { ...DEFAULT_CONFIG, ...(parsed.config || {}) };
+    if (!mergedConfig.brandName || mergedConfig.brandName.toUpperCase().includes('RAZY')) {
+      mergedConfig.brandName = 'DMAPAY';
+    }
+    if (!mergedConfig.merchantName || mergedConfig.merchantName.toUpperCase().includes('RAZY')) {
+      mergedConfig.merchantName = 'DMAPAY Financial Services';
+    }
+    if (!mergedConfig.logoUrl || mergedConfig.logoUrl.trim() === '') {
+      mergedConfig.logoUrl = '/assets/aistudio/IMG_20261213_095136_582_3926a478.jpg';
+    }
+    if (!Array.isArray(mergedConfig.banners) || mergedConfig.banners.length === 0) {
+      mergedConfig.banners = DEFAULT_PROMO_BANNERS.map((b) => ({ ...b }));
+    } else {
+      const defaultImageById: Record<string, string> = {
+        banner_dmapay_welcome: '/assets/aistudio/3189474982514_02277977.jpg',
+        banner_dmapay_team: '/assets/aistudio/4189475002988_2149baed.jpg',
+        banner_dmapay_upi: '/assets/aistudio/1189474550618_9b3d1937.jpg',
+        banner_dmapay_telegram: '/assets/aistudio/5189474566309_bdf85b60.jpg'
+      };
+      mergedConfig.banners = mergedConfig.banners.map((b) =>
+        defaultImageById[b.id] && !b.imageUrl
+          ? { ...b, imageUrl: defaultImageById[b.id] }
+          : b
+      );
+      if (!mergedConfig.banners.some((b) => b.id === 'banner_dmapay_telegram')) {
+        mergedConfig.banners.push({ ...DEFAULT_PROMO_BANNERS[3] });
+      }
+    }
+    if (typeof mergedConfig.buyRewardPercent !== 'number') mergedConfig.buyRewardPercent = 5.6;
+    if (typeof mergedConfig.usdtRateInr !== 'number') mergedConfig.usdtRateInr = 92;
+    if (typeof mergedConfig.teamLevel1Percent !== 'number') mergedConfig.teamLevel1Percent = 0.3;
+    if (typeof mergedConfig.teamLevel2Percent !== 'number') mergedConfig.teamLevel2Percent = 0.2;
+    if (typeof mergedConfig.teamLevel3Percent !== 'number') mergedConfig.teamLevel3Percent = 0.1;
+
+    if ((mergedConfig.minDepositInr ?? 0) < 200) mergedConfig.minDepositInr = 200;
+
+    const mergedRates: ExchangeRateConfig = { ...DEFAULT_RATES, ...(parsed.rates || {}) };
+    if ((mergedRates.minBuyInr ?? 0) < 200) mergedRates.minBuyInr = 200;
+
     return {
       users: parsed.users || {},
       mobileIndex: parsed.mobileIndex || {},
@@ -975,11 +1092,19 @@ export class FinancialStore {
       orders: parsed.orders || [],
       withdrawals: parsed.withdrawals || [],
       ledger: parsed.ledger || [],
-      rates: parsed.rates || DEFAULT_RATES,
+      rates: mergedRates,
       referrals: parsed.referrals || [],
       tickets: parsed.tickets || [],
-      config: { ...DEFAULT_CONFIG, ...(parsed.config || {}) },
-      notifications: parsed.notifications || [],
+      config: mergedConfig,
+      notifications: (parsed.notifications || [])
+        .filter(
+          (n: any) => n?.id !== 'notif_init_01' && !String(n?.title || '').includes('Welcome to Razy Pay v3.0')
+        )
+        .map((n: any) =>
+          n?.id === 'notif_1795943516226_ecc1e6' && n?.message === '9% commission active now'
+            ? { ...n, message: '5.6% commission active now' }
+            : n
+        ),
       admins: parsed.admins || [],
       auditLogs: parsed.auditLogs || [],
       sessions: parsed.sessions || {},
@@ -989,7 +1114,8 @@ export class FinancialStore {
       orderMilestoneClaims: parsed.orderMilestoneClaims || {},
       dailyLoginClaims: parsed.dailyLoginClaims || {},
       shareEvents: Array.isArray(parsed.shareEvents) ? parsed.shareEvents : [],
-      sharerFingerprints: parsed.sharerFingerprints || {}
+      sharerFingerprints: parsed.sharerFingerprints || {},
+      transfers: Array.isArray(parsed.transfers) ? parsed.transfers : []
     };
   }
 
@@ -1059,7 +1185,8 @@ export class FinancialStore {
       orderMilestoneClaims: {},
       dailyLoginClaims: {},
       shareEvents: [],
-      sharerFingerprints: {}
+      sharerFingerprints: {},
+      transfers: []
     };
   }
 
@@ -1180,6 +1307,9 @@ export class FinancialStore {
       this.db.rates.minBuyInr = 200;
     }
     if (!this.db.config) this.db.config = DEFAULT_CONFIG;
+    if ((this.db.config.minDepositInr ?? 0) < 200) {
+      this.db.config.minDepositInr = 200;
+    }
     if (!this.db.notifications) this.db.notifications = [];
     if (!this.db.admins) this.db.admins = [];
     if (!this.db.auditLogs) this.db.auditLogs = [];
@@ -1225,23 +1355,19 @@ export class FinancialStore {
       ];
     }
 
+    // Remove legacy Razy Pay v3.0 announcement if present
+    this.db.notifications = this.db.notifications.filter(
+      (n) => n.id !== 'notif_init_01' && !String(n.title || '').includes('Welcome to Razy Pay v3.0')
+    );
+
     // Seed sample notifications if empty
     if (this.db.notifications.length === 0) {
       this.db.notifications = [
         {
-          id: 'notif_init_01',
-          targetType: 'all',
-          title: 'Welcome to Razy Pay v3.0 High-Speed Settlement Rail',
-          message: 'All deposits and withdrawals are processed via instantaneous NPCI UPI channels. Enjoy 0% commission on select RP tiers!',
-          type: 'announcement',
-          createdAt: new Date(Date.now() - 86400000 * 2).toISOString(),
-          createdBy: 'Razy Pay System'
-        },
-        {
           id: 'notif_init_02',
           targetType: 'all',
           title: 'Security Alert: Protect Your 6-Digit Transaction PIN',
-          message: 'Never share your settlement PIN with anyone. Razy Pay support will never ask for your private PIN or password.',
+          message: 'Never share your settlement PIN with anyone. DMAPAY support will never ask for your private PIN or password.',
           type: 'security',
           createdAt: new Date(Date.now() - 86400000).toISOString(),
           createdBy: 'Security Desk'
@@ -1320,7 +1446,7 @@ export class FinancialStore {
     // Synchronize active config without overwriting or resetting user wallets/records
     if (this.db.config) {
       this.db.config.depositUpiId = 'razypy@ptyes';
-      this.db.config.telegramSupportUrl = 'https://t.me/RAZYPAYCUSTOMER';
+      this.db.config.telegramSupportUrl = 'https://t.me/DAM667_BOT';
       this.db.config.referralDepositBonusPercent = 3;
       this.db.config.referralRewardPaise = 0;
       if (!this.db.config.homepageBanner) {
@@ -1402,7 +1528,7 @@ export class FinancialStore {
     };
 
     const wallet: WalletBalances = {
-      availablePaise: 3000, // ₹30.00 new user welcome bonus
+      availablePaise: 9000, // ₹90.00 new user welcome bonus
       inReviewPaise: 0,
       escrowPaise: 0,
       totalDepositedPaise: 0,
@@ -1423,6 +1549,18 @@ export class FinancialStore {
 
     this.db.mobileIndex[cleanMobile] = userId;
     this.db.referralCodeIndex[userReferralCode] = userId;
+
+    this.db.ledger.push({
+      id: `led_welcome_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      userId,
+      entryType: 'WELCOME_BONUS',
+      amountPaise: wallet.availablePaise,
+      balanceBeforePaise: 0,
+      balanceAfterPaise: wallet.availablePaise,
+      description: 'New user welcome bonus credited (₹90.00)',
+      referenceId: `WELCOME-${userId}`,
+      createdAt: profile.createdAt
+    });
 
     // Record referral binding (3% referral bonus credits automatically on each approved deposit)
     if (referredBy && this.db.users[referredBy]) {
@@ -1914,7 +2052,7 @@ export class FinancialStore {
     };
 
     const wallet: WalletBalances = {
-      availablePaise: 3000, // ₹30.00 new user welcome bonus
+      availablePaise: 9000, // ₹90.00 new user welcome bonus
       inReviewPaise: 0,
       escrowPaise: 0,
       totalDepositedPaise: 0,
@@ -1943,7 +2081,7 @@ export class FinancialStore {
       amountPaise: wallet.availablePaise,
       balanceBeforePaise: 0,
       balanceAfterPaise: wallet.availablePaise,
-      description: 'New user welcome bonus credited (₹30.00)',
+      description: 'New user welcome bonus credited (₹90.00)',
       referenceId: `WELCOME-${newUserId}`,
       createdAt: profile.createdAt
     });
@@ -2530,8 +2668,12 @@ export class FinancialStore {
       user.profile.bankAccount = params.bankAccount;
     }
     if (Array.isArray(params.savedWallets)) {
-      if (!params.deleteWalletId && params.savedWallets.length > 1) {
-        throw new Error('Only 1 wallet can be added at a time. Remove your existing wallet first.');
+      const upiCount = params.savedWallets.filter((w) => w.type !== 'bank').length;
+      if (!params.deleteWalletId && upiCount > 1) {
+        throw new Error('Only 1 UPI account can be linked. Edit or remove your existing UPI account first.');
+      }
+      if (!params.deleteWalletId && params.savedWallets.length > 5) {
+        throw new Error('You can link up to 5 settlement accounts. Remove an existing account first.');
       }
       user.profile.savedWallets = params.savedWallets.map((w) => ({
         id: String(w.id),
@@ -2546,8 +2688,12 @@ export class FinancialStore {
         isDefault: Boolean(w.isDefault),
         createdAt: w.createdAt || new Date().toISOString()
       }));
-      const firstUpi = user.profile.savedWallets.find((w) => w.type === 'upi');
-      const firstBank = user.profile.savedWallets.find((w) => w.type === 'bank');
+      const firstUpi =
+        user.profile.savedWallets.find((w) => w.type === 'upi' && w.isDefault) ||
+        user.profile.savedWallets.find((w) => w.type === 'upi');
+      const firstBank =
+        user.profile.savedWallets.find((w) => w.type === 'bank' && w.isDefault) ||
+        user.profile.savedWallets.find((w) => w.type === 'bank');
       user.profile.upiId = firstUpi ? firstUpi.accountIdentifier : undefined;
       user.profile.upiHolderName = firstUpi ? firstUpi.holderName : undefined;
       if (firstBank) {
@@ -2588,32 +2734,47 @@ export class FinancialStore {
   public createBuyOrder(params: {
     userId: string;
     inrAmountPaise: number;
-    paymentMethod: 'razorpay' | 'upi_qr' | 'bank_transfer' | 'manual_review';
+    paymentMethod: 'gateway' | 'razorpay' | 'upi_qr' | 'bank_transfer' | 'manual_review';
     notes?: string;
     planLevel?: string;
+    channel?: 'upi' | 'usdt';
+    offerCode?: string;
+    idempotencyKey?: string;
   }): BuyOrder {
     const user = this.db.users[params.userId];
     if (!user) throw new Error('User not found');
 
-    const rates = this.db.rates;
-    const amountInr = params.inrAmountPaise / 100;
-
-    if (amountInr < rates.minBuyInr || amountInr > rates.maxBuyInr) {
-      throw new Error(`Order amount must be between ₹${rates.minBuyInr.toLocaleString('en-IN')} and ₹${rates.maxBuyInr.toLocaleString('en-IN')}`);
+    // Duplicate order protection via idempotency key
+    const cleanIdem = params.idempotencyKey ? String(params.idempotencyKey).trim().slice(0, 80) : '';
+    if (cleanIdem) {
+      const existing = (this.db.orders || []).find(
+        (o) => o.userId === params.userId && o.idempotencyKey === cleanIdem
+      );
+      if (existing) {
+        return existing;
+      }
     }
 
-    // Full credited balance with 9% commission + ₹2 additional commission for L1-L3
-    const feePaise = 0; // Zero deduction for users
-    const baseCommissionPaise = Math.round(params.inrAmountPaise * 0.09);
-    const isAdditionalEligible = params.planLevel && ['L1', 'L2', 'L3'].includes(params.planLevel.toUpperCase());
-    const additionalCommissionPaise = isAdditionalEligible ? 200 : 0;
-    const netAmountPaise = params.inrAmountPaise + baseCommissionPaise + additionalCommissionPaise;
+    const rates = this.db.rates;
+    const minBuy = Math.max(200, Math.min(rates.minBuyInr || 200, this.db.config?.minDepositInr || 200));
+    const maxBuy = Math.max(rates.maxBuyInr || 100000, this.db.config?.maxDepositInr || 100000);
+    const amountInr = params.inrAmountPaise / 100;
+
+    if (amountInr < minBuy || amountInr > maxBuy) {
+      throw new Error(`Order amount must be between ₹${minBuy.toLocaleString('en-IN')} and ₹${maxBuy.toLocaleString('en-IN')}`);
+    }
+
+    // Dynamic server-side DMAPAY commission/reward calculation (e.g. Price ₹30,000 * 5.6% = ₹1,680 => 31,680 IToken)
+    const feePaise = 0;
+    const rewardPercent = Number(this.db.config?.buyRewardPercent ?? 5.6);
+    const rewardPaise = Math.round(params.inrAmountPaise * (rewardPercent / 100));
+    const netAmountPaise = params.inrAmountPaise + rewardPaise;
     const unitsEstimated = Number((netAmountPaise / 100).toFixed(2));
 
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const expiresIso = new Date(nowMs + 5 * 60 * 1000).toISOString();
-    const orderId = `ORD-${nowMs.toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const expiresIso = new Date(nowMs + 15 * 60 * 1000).toISOString();
+    const orderId = `DMA-${nowMs.toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
     const order: BuyOrder = {
       id: orderId,
@@ -2622,13 +2783,18 @@ export class FinancialStore {
       userMobile: user.profile.mobile,
       orderType: 'buy',
       inrAmountPaise: params.inrAmountPaise,
-      rateInrPerUnit: rates.buyRate,
+      rateInrPerUnit: rates.buyRate || 1,
       unitsEstimated,
       feePaise,
       netAmountPaise,
       paymentMethod: params.paymentMethod,
       status: 'pending',
       notes: params.notes,
+      channel: params.channel === 'usdt' ? 'usdt' : 'upi',
+      offerCode: params.offerCode,
+      rewardPercent,
+      rewardPaise,
+      idempotencyKey: cleanIdem || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
       expiresAt: expiresIso
@@ -2705,6 +2871,17 @@ export class FinancialStore {
     order.updatedAt = new Date().toISOString();
     this.save();
     return order;
+  }
+
+  public discardFailedGatewayInitOrder(orderId: string, reason: string): void {
+    const idx = (this.db.orders || []).findIndex((o) => o.id === orderId && o.status === 'pending');
+    if (idx !== -1) {
+      this.db.orders[idx].status = 'failed';
+      this.db.orders[idx].rejectedReason = reason;
+      this.db.orders[idx].adminReason = reason;
+      this.db.orders[idx].updatedAt = new Date().toISOString();
+      this.save();
+    }
   }
 
   public submitOrderUtr(orderId: string, utr: string, paymentProofUrl?: string, userId?: string): BuyOrder {
@@ -2800,64 +2977,86 @@ export class FinancialStore {
   }
 
   private creditReferralDepositBonus(depositor: StoredUser, order: BuyOrder, nowIso: string): void {
-    const referrerId = depositor.profile.referredBy;
-    if (!referrerId || referrerId === depositor.profile.id) return;
-    const refUser = this.db.users[referrerId];
-    if (!refUser) return;
+    // DMAPAY 3-Level Verified Commission Structure:
+    // Level 1 = Eligible Buy × 0.3% (configurable), Level 2 = 0.2%, Level 3 = 0.1%
+    const levelRates: Array<{ level: 1 | 2 | 3; percent: number; entryType: 'TEAM_L1_COMMISSION' | 'TEAM_L2_COMMISSION' | 'TEAM_L3_COMMISSION' }> = [
+      { level: 1, percent: Number(this.db.config?.teamLevel1Percent ?? 0.3), entryType: 'TEAM_L1_COMMISSION' },
+      { level: 2, percent: Number(this.db.config?.teamLevel2Percent ?? 0.2), entryType: 'TEAM_L2_COMMISSION' },
+      { level: 3, percent: Number(this.db.config?.teamLevel3Percent ?? 0.1), entryType: 'TEAM_L3_COMMISSION' }
+    ];
 
-    const bonusPercent = Number(this.db.config?.referralDepositBonusPercent ?? 3);
-    const rewardPaise = Math.round((Number(order.inrAmountPaise) || 0) * (bonusPercent / 100));
-    if (rewardPaise <= 0) return;
+    const visited = new Set<string>([depositor.profile.id]);
+    let currentUplineId = depositor.profile.referredBy;
 
-    const refLedgerId = `REF-DEP-${order.id}`;
-    const alreadyCredited = (this.db.ledger || []).some(
-      (l) => l.entryType === 'REFERRAL_REWARD' && l.referenceId === refLedgerId
-    );
-    if (alreadyCredited) return;
+    for (const tier of levelRates) {
+      if (!currentUplineId || visited.has(currentUplineId)) break;
+      visited.add(currentUplineId);
 
-    const balBefore = refUser.wallet.availablePaise;
-    refUser.wallet.availablePaise += rewardPaise;
-    refUser.wallet.totalEarnedPaise += rewardPaise;
-    refUser.wallet.updatedAt = nowIso;
+      const uplineUser = this.db.users[currentUplineId];
+      if (!uplineUser) break;
 
-    const existingPending = (this.db.referrals || []).find(
-      (r) =>
-        r.referrerUserId === referrerId &&
-        r.referredUserId === depositor.profile.id &&
-        r.status === 'pending' &&
-        (r.rewardPaise || 0) === 0
-    );
+      const rewardPaise = Math.round((Number(order.inrAmountPaise) || 0) * (tier.percent / 100));
+      const refLedgerId = `TEAM-L${tier.level}-${order.id}`;
 
-    if (existingPending) {
-      existingPending.rewardPaise = rewardPaise;
-      existingPending.status = 'credited';
-      existingPending.triggerEvent = `DEPOSIT_${bonusPercent}PCT:${order.id}`;
-      existingPending.createdAt = nowIso;
-    } else {
-      this.db.referrals.push({
-        id: `ref_dep_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-        referrerUserId: referrerId,
-        referredUserId: depositor.profile.id,
-        referredUserMobile: depositor.profile.mobile,
-        rewardPaise,
-        status: 'credited',
-        triggerEvent: `DEPOSIT_${bonusPercent}PCT:${order.id}`,
-        createdAt: nowIso
-      });
+      if (rewardPaise > 0) {
+        const alreadyCredited = (this.db.ledger || []).some(
+          (l) =>
+            (l.referenceId === refLedgerId || (tier.level === 1 && l.referenceId === `REF-DEP-${order.id}`)) &&
+            l.userId === uplineUser.profile.id
+        );
+
+        if (!alreadyCredited) {
+          const balBefore = uplineUser.wallet.availablePaise;
+          uplineUser.wallet.availablePaise += rewardPaise;
+          uplineUser.wallet.totalEarnedPaise += rewardPaise;
+          uplineUser.wallet.updatedAt = nowIso;
+
+          const existingPending =
+            tier.level === 1
+              ? (this.db.referrals || []).find(
+                  (r) =>
+                    r.referrerUserId === uplineUser.profile.id &&
+                    r.referredUserId === depositor.profile.id &&
+                    r.status === 'pending' &&
+                    (r.rewardPaise || 0) === 0
+                )
+              : undefined;
+
+          if (existingPending) {
+            existingPending.rewardPaise = rewardPaise;
+            existingPending.status = 'credited';
+            existingPending.triggerEvent = `TEAM_L1_${tier.percent}PCT:${order.id}`;
+            existingPending.createdAt = nowIso;
+          } else {
+            this.db.referrals.push({
+              id: `ref_l${tier.level}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              referrerUserId: uplineUser.profile.id,
+              referredUserId: depositor.profile.id,
+              referredUserMobile: depositor.profile.mobile,
+              rewardPaise,
+              status: 'credited',
+              triggerEvent: `TEAM_L${tier.level}_${tier.percent}PCT:${order.id}`,
+              createdAt: nowIso
+            });
+          }
+
+          this.db.ledger.unshift({
+            id: `led_team_l${tier.level}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+            userId: uplineUser.profile.id,
+            relatedOrderId: order.id,
+            entryType: tier.entryType,
+            amountPaise: rewardPaise,
+            balanceBeforePaise: balBefore,
+            balanceAfterPaise: uplineUser.wallet.availablePaise,
+            description: `Level ${tier.level} (${tier.percent}%) Team Commission from ${depositor.profile.fullName || 'member'} on Buy Order ${order.id}`,
+            referenceId: refLedgerId,
+            createdAt: nowIso
+          });
+        }
+      }
+
+      currentUplineId = uplineUser.profile.referredBy;
     }
-
-    this.db.ledger.unshift({
-      id: `led_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-      userId: referrerId,
-      relatedOrderId: order.id,
-      entryType: 'REFERRAL_REWARD',
-      amountPaise: rewardPaise,
-      balanceBeforePaise: balBefore,
-      balanceAfterPaise: refUser.wallet.availablePaise,
-      description: `${bonusPercent}% Referral deposit bonus from ${depositor.profile.fullName || 'invitee'} (₹${(order.inrAmountPaise / 100).toLocaleString('en-IN')} deposit)`,
-      referenceId: refLedgerId,
-      createdAt: nowIso
-    });
   }
 
   // --- 1ST DEPOSIT REWARD (₹150 BONUS) ---
@@ -3018,9 +3217,9 @@ export class FinancialStore {
     if (!Number.isFinite(grossAmountPaise) || grossAmountPaise <= 10000) {
       throw new Error('Withdrawal request amount must be above ₹100.');
     }
-    if (grossAmountPaise >= user.wallet.availablePaise) {
+    if (grossAmountPaise > user.wallet.availablePaise) {
       throw new Error(
-        `Withdrawal amount must be less than your available balance (₹${(user.wallet.availablePaise / 100).toFixed(2)}).`
+        `Insufficient wallet balance. Available: ₹${(user.wallet.availablePaise / 100).toFixed(2)}.`
       );
     }
 
@@ -4297,7 +4496,9 @@ export class FinancialStore {
 
     const fallbackLedgerDesc = (l: LedgerEntry): string => {
       if (l.description && l.description.trim()) return l.description;
-      if (l.entryType === 'WELCOME_BONUS') return 'New User Welcome Bonus (₹30)';
+      if (l.entryType === 'WELCOME_BONUS') {
+        return `New User Welcome Bonus (₹${Math.round((l.amountPaise || 9000) / 100)})`;
+      }
       if (l.entryType === 'BUY_CREDIT') return `Buy RP Order ${l.referenceId || l.relatedOrderId || ''} credited`.trim();
       if (l.entryType === 'FIRST_DEPOSIT_REWARD') return '1st Deposit Starter Program Bonus (₹150)';
       if (l.entryType === 'DAILY_LOGIN_REWARD') return 'Daily Login Reward (₹5)';
@@ -4342,6 +4543,10 @@ export class FinancialStore {
 
     const dailyEarningEntryTypes = new Set([
       'REFERRAL_REWARD',
+      'TEAM_L1_COMMISSION',
+      'TEAM_L2_COMMISSION',
+      'TEAM_L3_COMMISSION',
+      'BUY_REWARD_BONUS',
       'FIRST_DEPOSIT_REWARD',
       'TASK_REWARD',
       'ORDER_MILESTONE_REWARD',
@@ -4366,6 +4571,11 @@ export class FinancialStore {
       dailyEarnedPaise
     };
 
+    const teamSummary = this.getUserTeamSummary(userId);
+    const transfers = this.getUserTransfers(userId);
+    const announcements = this.getUserAnnouncements(userId);
+    const banners = this.getPromoBanners(false);
+
     return {
       profile: user.profile,
       wallet: walletWithDailyStats,
@@ -4378,10 +4588,16 @@ export class FinancialStore {
       shareEarn: this.getUserShareEarnSummary(userId),
       unifiedOrders: this.getUserUnifiedOrders(userId),
       teamStats: {
-        totalInvites,
-        totalEarnedPaise: teamEarnedPaise,
+        totalInvites: teamSummary.teamCount || totalInvites,
+        totalEarnedPaise: teamSummary.totalCommissionPaise || teamEarnedPaise,
         referrals: userReferrals
       },
+      teamSummary,
+      transfers,
+      announcements,
+      banners,
+      todayProfitPaise: dailyEarnedPaise,
+      rewardPercent: Number(this.db.config?.buyRewardPercent ?? 5.6),
       rates: this.db.rates,
       config: this.db.config
     };
@@ -5445,6 +5661,490 @@ export class FinancialStore {
     };
   }
 
+  // --- DMAPAY PROMO BANNERS ---
+  public getPromoBanners(includeInactive: boolean = false): PromoBannerItem[] {
+    const raw =
+      Array.isArray(this.db.config?.banners) && this.db.config.banners.length > 0
+        ? this.db.config.banners
+        : DEFAULT_PROMO_BANNERS;
+    const filtered = includeInactive ? raw : raw.filter((b) => b.isActive !== false);
+    return [...filtered].sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
+  }
+
+  public savePromoBanners(banners: PromoBannerItem[], adminName: string = 'SuperAdmin'): PromoBannerItem[] {
+    const sanitized: PromoBannerItem[] = (Array.isArray(banners) ? banners : [])
+      .slice(0, 12)
+      .map((b, idx) => ({
+        id: String(b.id || `banner_${Date.now()}_${idx}`).slice(0, 64),
+        title: String(b.title || 'DMAPAY Announcement').trim().slice(0, 100),
+        subtitle: String(b.subtitle || '').trim().slice(0, 220),
+        badgeText: b.badgeText ? String(b.badgeText).trim().slice(0, 32) : undefined,
+        ctaLabel: b.ctaLabel ? String(b.ctaLabel).trim().slice(0, 32) : undefined,
+        ctaTab: (['home', 'buy', 'upi', 'team', 'mine'].includes(String(b.ctaTab))
+          ? b.ctaTab
+          : 'buy') as PromoBannerItem['ctaTab'],
+        accentFrom: b.accentFrom || '#1689DC',
+        accentTo: b.accentTo || '#087ACB',
+        imageUrl:
+          b.imageUrl && /^(\/assets\/|https?:\/\/)/i.test(String(b.imageUrl).trim())
+            ? String(b.imageUrl).trim().slice(0, 500)
+            : undefined,
+        isActive: b.isActive !== false,
+        sortOrder: Number.isFinite(Number(b.sortOrder)) ? Number(b.sortOrder) : idx + 1,
+        createdAt: b.createdAt || new Date().toISOString()
+      }));
+
+    this.db.config.banners = sanitized;
+    this.addAuditLog({
+      adminName,
+      action: 'Updated Promo Banners',
+      category: 'settings',
+      details: `Saved ${sanitized.length} promotional banners (${sanitized.filter((x) => x.isActive).length} active)`
+    });
+    this.save();
+    return sanitized;
+  }
+
+  // --- DMAPAY MARKETPLACE OFFERS (SERVER-CALCULATED RANDOMIZED TIERS ₹200–₹20,000) ---
+  public getMarketplaceOffers(channel: 'upi' | 'usdt' = 'upi'): MarketplaceOrderOffer[] {
+    const rewardPercent = Number(this.db.config?.buyRewardPercent ?? 5.6);
+    const usdtRateInr = Math.max(1, Number(this.db.config?.usdtRateInr ?? 92));
+
+    const tierSet = new Set<number>();
+    const fillBucket = (min: number, max: number, targetCount: number) => {
+      let added = 0;
+      let guard = 0;
+      while (added < targetCount && guard < targetCount * 20) {
+        guard += 1;
+        const val = crypto.randomInt(min, max + 1);
+        if (!tierSet.has(val)) {
+          tierSet.add(val);
+          added += 1;
+        }
+      }
+    };
+
+    fillBucket(200, 999, 45);
+    fillBucket(1000, 2999, 45);
+    fillBucket(3000, 4999, 45);
+    fillBucket(5000, 7999, 45);
+    fillBucket(8000, 9999, 40);
+    fillBucket(10000, 20000, 45);
+
+    const tiersInr = Array.from(tierSet).sort((a, b) => a - b);
+
+    const categorize = (amt: number): MarketplaceOrderOffer['category'] => {
+      if (amt <= 999) return '0-999';
+      if (amt <= 2999) return '1000-2999';
+      if (amt <= 4999) return '3000-4999';
+      if (amt <= 7999) return '5000-7999';
+      if (amt <= 9999) return '8000-9999';
+      return '10000+';
+    };
+
+    return tiersInr.map((priceInr, idx) => {
+      const pricePaise = Math.round(priceInr * 100);
+      const rewardPaise = Math.round(pricePaise * (rewardPercent / 100));
+      const totalItokenPaise = pricePaise + rewardPaise;
+      const codePrefix = channel === 'usdt' ? 'USDT' : 'UPI';
+      const orderNumber = `DMA-${codePrefix}-${String(101 + idx).padStart(3, '0')}`;
+      return {
+        id: `${channel}_${priceInr}`,
+        orderNumber,
+        channel,
+        priceInr,
+        pricePaise,
+        usdtAmount: channel === 'usdt' ? Number((priceInr / usdtRateInr).toFixed(2)) : undefined,
+        rewardPercent,
+        rewardInr: Number((rewardPaise / 100).toFixed(2)),
+        rewardPaise,
+        totalItoken: Number((totalItokenPaise / 100).toFixed(2)),
+        totalItokenPaise,
+        category: categorize(priceInr),
+        paymentMethods: channel === 'usdt' ? ['TRC20 USDT', 'Verified Desk'] : ['Payment Gateway', 'UPI Apps via Gateway']
+      };
+    });
+  }
+
+  // --- USER ORDER SIZE & AUTO-SELLING PREFERENCES ---
+  public updateOrderSizePreference(
+    userId: string,
+    pref: { minInr?: number; maxInr?: number; autoSellingEnabled?: boolean }
+  ): UserOrderSizePreference {
+    const user = this.db.users[userId];
+    if (!user) throw new Error('User not found');
+
+    const prev = user.profile.orderSizePreference || {
+      minInr: 200,
+      maxInr: 50000,
+      autoSellingEnabled: false,
+      updatedAt: new Date().toISOString()
+    };
+
+    const nextMin =
+      pref.minInr !== undefined
+        ? Math.max(200, Math.min(100000, Math.round(Number(pref.minInr) || 200)))
+        : Math.max(200, prev.minInr);
+    const nextMax =
+      pref.maxInr !== undefined ? Math.max(nextMin, Math.min(100000, Math.round(Number(pref.maxInr) || 50000))) : Math.max(nextMin, prev.maxInr);
+    const nextAuto =
+      typeof pref.autoSellingEnabled === 'boolean' ? pref.autoSellingEnabled : prev.autoSellingEnabled;
+
+    const updated: UserOrderSizePreference = {
+      minInr: nextMin,
+      maxInr: nextMax,
+      autoSellingEnabled: nextAuto,
+      updatedAt: new Date().toISOString()
+    };
+    user.profile.orderSizePreference = updated;
+    this.save();
+    return updated;
+  }
+
+  // --- INTERNAL ITOKEN TRANSFER (SERVER-VERIFIED ATOMIC LEDGER) ---
+  public transferItoken(
+    senderUserId: string,
+    params: {
+      recipientIdentifier: string;
+      amountInr: number;
+      pin?: string;
+      note?: string;
+      idempotencyKey?: string;
+    }
+  ): { transfer: ITokenTransferRecord; senderWallet: WalletBalances } {
+    const sender = this.db.users[senderUserId];
+    if (!sender) throw new Error('Sender account not found');
+    if (sender.profile.accountStatus !== 'active') {
+      throw new Error('Your account is currently restricted from transfers.');
+    }
+
+    const cleanIdem = params.idempotencyKey ? String(params.idempotencyKey).trim().slice(0, 80) : '';
+    if (cleanIdem) {
+      const existing = (this.db.transfers || []).find(
+        (t) => t.senderUserId === senderUserId && t.id === cleanIdem
+      );
+      if (existing) {
+        return { transfer: existing, senderWallet: sender.wallet };
+      }
+    }
+
+    // Verify Transaction PIN if user has set one
+    if (sender.pinHash && sender.pinSalt) {
+      const cleanPin = String(params.pin || '').trim();
+      if (!cleanPin) {
+        throw new Error('Please enter your 6-digit Transaction Password to authorize this transfer.');
+      }
+      if (!verifyHashSecret(cleanPin, sender.pinSalt, sender.pinHash)) {
+        throw new Error('Incorrect Transaction Password.');
+      }
+    }
+
+    const amountInr = Number(params.amountInr);
+    if (!Number.isFinite(amountInr) || amountInr < 10 || amountInr > 100000) {
+      throw new Error('Transfer amount must be between ₹10 and ₹100,000 IToken.');
+    }
+    const amountPaise = Math.round(amountInr * 100);
+    if (sender.wallet.availablePaise < amountPaise) {
+      throw new Error('Insufficient available IToken balance for this transfer.');
+    }
+
+    const rawIdentifier = String(params.recipientIdentifier || '').trim();
+    if (!rawIdentifier) {
+      throw new Error('Please enter recipient User ID, Mobile Number, or Referral Code.');
+    }
+
+    const cleanDigits = rawIdentifier.replace(/\D/g, '');
+    const normalizedUpper = rawIdentifier.toUpperCase();
+    let recipient: StoredUser | undefined =
+      this.db.users[rawIdentifier] ||
+      (cleanDigits.length >= 10 && this.db.mobileIndex[cleanDigits]
+        ? this.db.users[this.db.mobileIndex[cleanDigits]]
+        : undefined) ||
+      (this.db.referralCodeIndex[normalizedUpper]
+        ? this.db.users[this.db.referralCodeIndex[normalizedUpper]]
+        : undefined);
+
+    if (!recipient) {
+      recipient = Object.values(this.db.users).find(
+        (u) =>
+          u.profile.id.toLowerCase() === rawIdentifier.toLowerCase() ||
+          u.profile.mobile === cleanDigits ||
+          u.profile.referralCode.toUpperCase() === normalizedUpper
+      );
+    }
+
+    if (!recipient) {
+      throw new Error('Recipient DMAPAY account not found. Please check the User ID or Mobile Number.');
+    }
+    if (recipient.profile.id === sender.profile.id) {
+      throw new Error('You cannot transfer IToken to your own account.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const transferId = cleanIdem || `TRF-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const cleanNote = String(params.note || '').trim().slice(0, 120);
+
+    const senderBefore = sender.wallet.availablePaise;
+    sender.wallet.availablePaise -= amountPaise;
+    sender.wallet.updatedAt = nowIso;
+
+    const recipientBefore = recipient.wallet.availablePaise;
+    recipient.wallet.availablePaise += amountPaise;
+    recipient.wallet.updatedAt = nowIso;
+
+    const transfer: ITokenTransferRecord = {
+      id: transferId,
+      senderUserId: sender.profile.id,
+      senderName: sender.profile.fullName,
+      senderMobile: sender.profile.mobile,
+      recipientUserId: recipient.profile.id,
+      recipientName: recipient.profile.fullName,
+      recipientMobile: recipient.profile.mobile,
+      amountPaise,
+      note: cleanNote || undefined,
+      status: 'completed',
+      createdAt: nowIso
+    };
+
+    if (!Array.isArray(this.db.transfers)) this.db.transfers = [];
+    this.db.transfers.unshift(transfer);
+
+    this.db.ledger.unshift({
+      id: `led_trf_out_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      userId: sender.profile.id,
+      entryType: 'ITOKEN_TRANSFER_OUT',
+      amountPaise: -amountPaise,
+      balanceBeforePaise: senderBefore,
+      balanceAfterPaise: sender.wallet.availablePaise,
+      description: `Transferred ₹${amountInr.toLocaleString('en-IN')} IToken to ${recipient.profile.fullName} (${recipient.profile.id})${cleanNote ? ` — ${cleanNote}` : ''}`,
+      referenceId: transferId,
+      createdAt: nowIso
+    });
+
+    this.db.ledger.unshift({
+      id: `led_trf_in_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      userId: recipient.profile.id,
+      entryType: 'ITOKEN_TRANSFER_IN',
+      amountPaise: amountPaise,
+      balanceBeforePaise: recipientBefore,
+      balanceAfterPaise: recipient.wallet.availablePaise,
+      description: `Received ₹${amountInr.toLocaleString('en-IN')} IToken from ${sender.profile.fullName} (${sender.profile.id})${cleanNote ? ` — ${cleanNote}` : ''}`,
+      referenceId: transferId,
+      createdAt: nowIso
+    });
+
+    this.addAuditLog({
+      adminName: 'User Transfer',
+      action: `IToken Transfer ${transferId}`,
+      category: 'wallets',
+      targetId: transferId,
+      targetName: `${sender.profile.fullName} -> ${recipient.profile.fullName}`,
+      details: `Amount: ₹${amountInr.toFixed(2)} IToken`
+    });
+
+    this.save();
+    return { transfer, senderWallet: sender.wallet };
+  }
+
+  public getUserTransfers(userId: string): ITokenTransferRecord[] {
+    return (this.db.transfers || [])
+      .filter((t) => t.senderUserId === userId || t.recipientUserId === userId)
+      .map((t) => ({
+        ...t,
+        direction: t.senderUserId === userId ? ('sent' as const) : ('received' as const)
+      }))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+
+  // --- USER ANNOUNCEMENTS (REAL BACKEND NOTIFICATIONS ONLY) ---
+  public getUserAnnouncements(userId: string): NotificationRecord[] {
+    return (this.db.notifications || [])
+      .filter(
+        (n) =>
+          (n.targetType === 'all' || n.targetUserId === userId) &&
+          n.id !== 'notif_init_01' &&
+          !String(n.title || '').includes('Welcome to Razy Pay v3.0')
+      )
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 20);
+  }
+
+  // --- 3-LEVEL TEAM & REFERRAL DASHBOARD SUMMARY ---
+  public getUserTeamSummary(userId: string): TeamDashboardSummary {
+    const user = this.db.users[userId];
+    const l1Rate = Number(this.db.config?.teamLevel1Percent ?? 0.3);
+    const l2Rate = Number(this.db.config?.teamLevel2Percent ?? 0.2);
+    const l3Rate = Number(this.db.config?.teamLevel3Percent ?? 0.1);
+    const todayIstKey = toIstDateKey(new Date());
+
+    const maskMob = (mob: string) => {
+      const clean = String(mob || '').replace(/\D/g, '');
+      if (clean.length < 6) return clean || 'Member';
+      return `${clean.slice(0, 2)}****${clean.slice(-4)}`;
+    };
+
+    const childrenByReferrer = new Map<string, StoredUser[]>();
+    for (const u of Object.values(this.db.users)) {
+      if (u.profile.referredBy && u.profile.referredBy !== u.profile.id) {
+        const list = childrenByReferrer.get(u.profile.referredBy) || [];
+        list.push(u);
+        childrenByReferrer.set(u.profile.referredBy, list);
+      }
+    }
+
+    const approvedOrdersByUser = new Map<string, BuyOrder[]>();
+    for (const o of this.db.orders || []) {
+      if (o.status !== 'approved') continue;
+      const list = approvedOrdersByUser.get(o.userId) || [];
+      list.push(o);
+      approvedOrdersByUser.set(o.userId, list);
+    }
+
+    const commissionByFromUser = new Map<string, number>();
+    const commissionHistory: TeamCommissionEntry[] = [];
+    for (const l of this.db.ledger || []) {
+      if (l.userId !== userId) continue;
+      if (
+        l.entryType === 'TEAM_L1_COMMISSION' ||
+        l.entryType === 'TEAM_L2_COMMISSION' ||
+        l.entryType === 'TEAM_L3_COMMISSION' ||
+        l.entryType === 'REFERRAL_REWARD'
+      ) {
+        const level: 1 | 2 | 3 =
+          l.entryType === 'TEAM_L2_COMMISSION' ? 2 : l.entryType === 'TEAM_L3_COMMISSION' ? 3 : 1;
+        const ratePercent = level === 1 ? l1Rate : level === 2 ? l2Rate : l3Rate;
+        const relOrder = l.relatedOrderId
+          ? (this.db.orders || []).find((o) => o.id === l.relatedOrderId)
+          : undefined;
+        const fromUserId = relOrder?.userId || '';
+        const fromUser = fromUserId ? this.db.users[fromUserId] : undefined;
+        if (fromUserId) {
+          commissionByFromUser.set(fromUserId, (commissionByFromUser.get(fromUserId) || 0) + (l.amountPaise || 0));
+        }
+        commissionHistory.push({
+          id: l.id,
+          level,
+          fromUserId,
+          fromUserName: fromUser?.profile?.fullName || relOrder?.userName || 'Team Member',
+          orderId: l.relatedOrderId || l.referenceId,
+          eligibleBuyPaise: relOrder?.inrAmountPaise || 0,
+          ratePercent,
+          commissionPaise: l.amountPaise || 0,
+          createdAt: l.createdAt
+        });
+      }
+    }
+
+    const buildLevelList = (usersList: StoredUser[], level: 1 | 2 | 3): TeamLevelMember[] => {
+      return usersList
+        .map((m) => {
+          const mOrders = approvedOrdersByUser.get(m.profile.id) || [];
+          const totalBuyPaise = mOrders.reduce((s, o) => s + (o.inrAmountPaise || 0), 0);
+          const todayBuyPaise = mOrders
+            .filter((o) => toIstDateKey(o.approvedAt || o.updatedAt || o.createdAt) === todayIstKey)
+            .reduce((s, o) => s + (o.inrAmountPaise || 0), 0);
+          return {
+            userId: m.profile.id,
+            fullName: m.profile.fullName || 'Member',
+            maskedMobile: maskMob(m.profile.mobile),
+            level,
+            joinedAt: m.profile.createdAt,
+            totalBuyPaise,
+            todayBuyPaise,
+            commissionGeneratedPaise: commissionByFromUser.get(m.profile.id) || 0
+          };
+        })
+        .sort((a, b) => new Date(b.joinedAt).getTime() - new Date(a.joinedAt).getTime());
+    };
+
+    const visited = new Set<string>([userId]);
+    const l1Users = (childrenByReferrer.get(userId) || []).filter((u) => !visited.has(u.profile.id));
+    l1Users.forEach((u) => visited.add(u.profile.id));
+
+    const l2Users: StoredUser[] = [];
+    for (const u1 of l1Users) {
+      for (const child of childrenByReferrer.get(u1.profile.id) || []) {
+        if (!visited.has(child.profile.id)) {
+          visited.add(child.profile.id);
+          l2Users.push(child);
+        }
+      }
+    }
+
+    const l3Users: StoredUser[] = [];
+    for (const u2 of l2Users) {
+      for (const child of childrenByReferrer.get(u2.profile.id) || []) {
+        if (!visited.has(child.profile.id)) {
+          visited.add(child.profile.id);
+          l3Users.push(child);
+        }
+      }
+    }
+
+    const level1 = buildLevelList(l1Users, 1);
+    const level2 = buildLevelList(l2Users, 2);
+    const level3 = buildLevelList(l3Users, 3);
+
+    const todayTeamTopupsPaise = [...level1, ...level2, ...level3].reduce((s, m) => s + m.todayBuyPaise, 0);
+    const todayDirectUsdtPaise = l1Users.reduce((sum, m) => {
+      const mOrders = approvedOrdersByUser.get(m.profile.id) || [];
+      return (
+        sum +
+        mOrders
+          .filter(
+            (o) =>
+              o.channel === 'usdt' &&
+              toIstDateKey(o.approvedAt || o.updatedAt || o.createdAt) === todayIstKey
+          )
+          .reduce((s, o) => s + (o.inrAmountPaise || 0), 0)
+      );
+    }, 0);
+
+    const totalCommissionPaise = commissionHistory.reduce((s, c) => s + (c.commissionPaise || 0), 0);
+
+    const referralActivity: TeamDashboardSummary['referralActivity'] = [
+      ...[...level1, ...level2, ...level3].map((m) => ({
+        id: `join_${m.userId}`,
+        type: 'signup' as const,
+        level: m.level,
+        memberName: m.fullName,
+        detail: `Joined Level ${m.level} team (${m.maskedMobile})`,
+        createdAt: m.joinedAt
+      })),
+      ...commissionHistory.map((c) => ({
+        id: `comm_${c.id}`,
+        type: 'commission' as const,
+        level: c.level,
+        memberName: c.fromUserName,
+        detail: `Level ${c.level} commission (${c.ratePercent}%) on ${c.orderId}`,
+        amountPaise: c.commissionPaise,
+        createdAt: c.createdAt
+      }))
+    ]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 40);
+
+    return {
+      teamCount: level1.length + level2.length + level3.length,
+      totalCommissionPaise,
+      myTotalProfitPaise: user?.wallet?.totalEarnedPaise || 0,
+      todayTeamTopupsPaise,
+      todayDirectUsdtPaise,
+      rates: {
+        level1Percent: l1Rate,
+        level2Percent: l2Rate,
+        level3Percent: l3Rate
+      },
+      level1,
+      level2,
+      level3,
+      commissionHistory: commissionHistory.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      ),
+      referralActivity
+    };
+  }
+
   public updateConfig(newConfig: Partial<RushPayPlatformConfig>, adminName: string = 'SuperAdmin'): RushPayPlatformConfig {
     this.db.config = {
       ...this.db.config,
@@ -5454,7 +6154,7 @@ export class FinancialStore {
       adminName,
       action: 'Updated Website & Payment Rail Settings',
       category: 'settings',
-      details: `UPI VPA: ${this.db.config.depositUpiId}, Maintenance: ${this.db.config.isMaintenanceMode}`
+      details: `UPI VPA: ${this.db.config.depositUpiId}, Buy Commission: ${this.db.config.buyRewardPercent ?? 5.6}%, Maintenance: ${this.db.config.isMaintenanceMode}`
     });
     this.save();
     return this.db.config;

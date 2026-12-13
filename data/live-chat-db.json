@@ -2,10 +2,10 @@
   "agents": [
     {
       "id": "agent_priya",
-      "name": "RAZY PAY Agent Support",
+      "name": "DMAPAY Support Desk",
       "roleTitle": "Senior Support Specialist",
-      "avatarInitials": "RP",
-      "avatarColor": "#2563eb",
+      "avatarInitials": "DM",
+      "avatarColor": "#1689DC",
       "isOnline": true,
       "lastSeenAt": "2026-12-02T03:55:46.978Z"
     },
@@ -36,7 +36,10 @@
     "gst:gst_e16375625b666d02": "conv_bf3c97463c0c3d8f",
     "gst:gst_eecba2219dd66104": "conv_dffd7ccfc3121d0f",
     "usr:usr_ab098697485092eb": "conv_aa661527141785f9",
-    "usr:usr_rush_demo_001": "conv_2ab9ca4dfc5e3cde"
+    "usr:usr_rush_demo_001": "conv_58c44fbd48dc2197",
+    "gst:gst_88e60f56fd7e8bce": "conv_e70bc0b5fae9d293",
+    "gst:gst_adc2260db22238ee": "conv_c90daa99b549ae73",
+    "gst:gst_3ee381bbd359e7ef": "conv_34e4b5742a85fc13"
   },
   "messagesByConv": {
     "conv_3334f370cbe6789c": [],
@@ -84,7 +87,7 @@
         "id": "msg_2422238331edea88",
         "conversationId": "conv_dffd7ccfc3121d0f",
         "senderRole": "agent",
-        "senderName": "RAZY PAY Agent Support",
+        "senderName": "DMAPAY Support Desk",
         "body": "Hello from Priya! Checking your withdrawal right now.",
         "attachments": [],
         "deliveryStatus": "delivered",
@@ -102,6 +105,10 @@
       }
     ],
     "conv_aa661527141785f9": [],
-    "conv_2ab9ca4dfc5e3cde": []
+    "conv_2ab9ca4dfc5e3cde": [],
+    "conv_e70bc0b5fae9d293": [],
+    "conv_c90daa99b549ae73": [],
+    "conv_34e4b5742a85fc13": [],
+    "conv_58c44fbd48dc2197": []
   }
 }

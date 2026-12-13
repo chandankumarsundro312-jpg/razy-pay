@@ -312,6 +312,7 @@ export const liveChatClient = {
               handlers.onTyping(parsed.payload);
               break;
             case 'agent:status':
+            case 'support:status':
               handlers.onAgentStatus(parsed.payload);
               break;
             default:
@@ -610,6 +611,7 @@ export const adminChatClient = {
               handlers.onTyping(parsed.payload);
               break;
             case 'agent:status':
+            case 'support:status':
               handlers.onAgentStatus(parsed.payload);
               break;
             default:

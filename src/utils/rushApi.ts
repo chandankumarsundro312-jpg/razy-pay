@@ -12,7 +12,12 @@ import {
   UnifiedOrderRecord,
   OrderRewardsStatus,
   DailyLoginStatus,
-  RegisteredSettlementWallet
+  RegisteredSettlementWallet,
+  PromoBannerItem,
+  MarketplaceOrderOffer,
+  ITokenTransferRecord,
+  UserOrderSizePreference,
+  TeamDashboardSummary
 } from '../types/rushpay';
 
 const STORAGE_KEY = 'rps_token';
@@ -671,14 +676,73 @@ export const rushApi = {
   // Buy Orders
   async createBuyOrder(params: {
     amountInr: number;
-    paymentMethod: 'razorpay' | 'upi_qr' | 'bank_transfer' | 'manual_review';
+    paymentMethod: 'gateway' | 'razorpay' | 'upi_qr' | 'bank_transfer' | 'manual_review';
     notes?: string;
     planLevel?: string;
-  }): Promise<{ success: boolean; order: BuyOrder; message: string; serverNow?: string }> {
+    channel?: 'upi' | 'usdt';
+    offerCode?: string;
+    idempotencyKey?: string;
+  }): Promise<{
+    success: boolean;
+    order: BuyOrder;
+    message: string;
+    gatewayConfigured?: boolean;
+    gatewayActive?: boolean;
+    serverNow?: string;
+  }> {
     return rushRequest('/api/rush/orders/buy', {
       method: 'POST',
       body: JSON.stringify(params)
     });
+  },
+
+  // DMAPAY Marketplace Offers
+  async getMarketplaceOffers(channel: 'upi' | 'usdt' = 'upi'): Promise<{
+    success: boolean;
+    channel: 'upi' | 'usdt';
+    rewardPercent: number;
+    usdtRateInr: number;
+    minOrderInr: number;
+    maxOrderInr: number;
+    offers: MarketplaceOrderOffer[];
+  }> {
+    return rushRequest(`/api/rush/marketplace/offers?channel=${encodeURIComponent(channel)}`);
+  },
+
+  // DMAPAY Order Size & Auto-Selling Preferences
+  async saveOrderSizePreference(params: {
+    minInr?: number;
+    maxInr?: number;
+    autoSellingEnabled?: boolean;
+  }): Promise<{ success: boolean; preference: UserOrderSizePreference; message: string }> {
+    return rushRequest('/api/rush/user/order-size', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  },
+
+  // DMAPAY Internal IToken Transfer
+  async transferItoken(params: {
+    recipientIdentifier: string;
+    amountInr: number;
+    pin?: string;
+    note?: string;
+    idempotencyKey?: string;
+  }): Promise<{ success: boolean; message: string; transfer: ITokenTransferRecord; wallet: WalletBalances }> {
+    return rushRequest('/api/rush/user/transfer-itoken', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  },
+
+  // DMAPAY 3-Level Team Summary
+  async getTeamSummary(): Promise<{ success: boolean; teamSummary: TeamDashboardSummary }> {
+    return rushRequest('/api/rush/user/team');
+  },
+
+  // DMAPAY Dynamic Announcements
+  async getUserAnnouncements(): Promise<{ success: boolean; announcements: NotificationRecord[] }> {
+    return rushRequest('/api/rush/user/announcements');
   },
 
   async expireBuyOrder(orderId: string): Promise<{ success: boolean; order: BuyOrder; failed: boolean }> {
@@ -887,34 +951,40 @@ export const rushApi = {
       return {
         rates: {
           id: 'INR_STABLE_V1',
-          pair: 'INR / PAY UNIT',
+          pair: 'INR / ITOKEN',
           buyRate: 1.0,
-          sellRate: 0.995,
-          buyFeePercent: 0.5,
-          sellFeePercent: 0.75,
-          minBuyInr: 100,
-          maxBuyInr: 500000,
-          minSellInr: 500,
-          maxSellInr: 200000,
+          sellRate: 1.0,
+          buyFeePercent: 0,
+          sellFeePercent: 0,
+          minBuyInr: 200,
+          maxBuyInr: 100000,
+          minSellInr: 200,
+          maxSellInr: 100000,
           lastUpdated: new Date().toISOString(),
           updatedBy: 'System Resilient Engine'
         },
         config: {
-          brandName: 'RAZY PAY',
-          tagline: 'High-Performance Financial Operating System & Verified INR Settlement',
-          supportEmail: 'support@razypay.network',
+          brandName: 'DMAPAY',
+          tagline: 'Modern Mobile-First Fintech & Verified IToken Settlement Platform',
+          supportEmail: 'support@dmapay.in',
           supportPhone: '+91 9572918366',
-          telegramSupportUrl: 'https://t.me/Razypaysupport',
-          minDepositInr: 100,
-          maxDepositInr: 500000,
-          minWithdrawInr: 500,
-          maxWithdrawInr: 200000,
-          defaultBuyFeePercent: 0.5,
-          defaultSellFeePercent: 0.75,
+          telegramSupportUrl: 'https://t.me/DMAPAYSUPPORT',
+          minDepositInr: 200,
+          maxDepositInr: 100000,
+          minWithdrawInr: 200,
+          maxWithdrawInr: 100000,
+          defaultBuyFeePercent: 0,
+          defaultSellFeePercent: 0,
           referralRewardPaise: 0,
-          referralDepositBonusPercent: 3,
+          referralDepositBonusPercent: 0.3,
+          buyRewardPercent: 5.6,
+          usdtRateInr: 92,
+          teamLevel1Percent: 0.3,
+          teamLevel2Percent: 0.2,
+          teamLevel3Percent: 0.1,
           depositUpiId: 'razypy@ptyes',
-          merchantName: 'Razy Pay Global Services',
+          merchantName: 'DMAPAY Financial Services',
+          logoUrl: '/assets/aistudio/IMG_20261213_095136_582_3926a478.jpg',
           isMaintenanceMode: false
         }
       };
@@ -1135,6 +1205,17 @@ export const rushApi = {
 
   async getAdminShareEarn(adminToken: string) {
     return rushAdminRequest<{ success: boolean; data: any }>('/api/rush/admin/share-earn', adminToken);
+  },
+
+  async getAdminBanners(adminToken: string) {
+    return rushAdminRequest<{ success: boolean; banners: PromoBannerItem[] }>('/api/rush/admin/banners', adminToken);
+  },
+
+  async saveAdminBanners(adminToken: string, banners: PromoBannerItem[]) {
+    return rushAdminRequest<{ success: boolean; banners: PromoBannerItem[]; message: string }>('/api/rush/admin/banners', adminToken, {
+      method: 'PUT',
+      body: JSON.stringify({ banners })
+    });
   }
 };
 

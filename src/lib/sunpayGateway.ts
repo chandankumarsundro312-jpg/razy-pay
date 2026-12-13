@@ -264,12 +264,12 @@ export async function createSunPayPayinOrder(
     merchantOrderNo: params.merchantOrderNo,
     amount: Number(params.amountInr).toFixed(2),
     currency: 'INR',
-    payinName: (params.payinName || 'RAZY PAY Customer').trim().slice(0, 80),
+    payinName: (params.payinName || 'DMAPAY Customer').trim().slice(0, 80),
     payinPhone: cleanPhone,
-    payinEmail: (params.payinEmail || 'support@razypay.network').trim(),
+    payinEmail: (params.payinEmail || 'support@dmapay.in').trim(),
     notifyUrl: params.notifyUrl,
     returnUrl: params.returnUrl,
-    mark: params.mark || 'RAZY PAY Buy RP Order'
+    mark: params.mark || 'DMAPAY Buy IToken Order'
   };
 
   try {

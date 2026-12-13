@@ -44,11 +44,14 @@ import {
   Download,
   AlertCircle,
   Headphones,
-  Share2
+  Share2,
+  Trash2,
+  Image as ImageIcon
 } from 'lucide-react';
 import { rushApi } from '../../utils/rushApi';
 import { api } from '../../utils/api';
 import { AdminLiveChatConsole } from './AdminLiveChatConsole';
+import { DmapayLogo } from '../dmapay/DmapayLogo';
 import {
   syncAllUserDataToFirestore,
   syncNoticeToFirestore,
@@ -69,7 +72,8 @@ import {
   AdminAccount,
   NotificationRecord,
   SupportTicket,
-  AdminShareEarnOverview
+  AdminShareEarnOverview,
+  PromoBannerItem
 } from '../../types/rushpay';
 
 interface RazyPayAdminDashboardProps {
@@ -222,6 +226,10 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
   const [ratesForm, setRatesForm] = useState<Partial<ExchangeRateConfig>>({});
   const [isSavingSettings, setIsSavingSettings] = useState(false);
 
+  // Promotional Banners State
+  const [promoBanners, setPromoBanners] = useState<PromoBannerItem[]>([]);
+  const [isSavingBanners, setIsSavingBanners] = useState(false);
+
   // Primary Fetch Function
   const fetchAllData = useCallback(async () => {
     setIsRefreshing(true);
@@ -272,6 +280,10 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
       // 10. Share & Earn Overview
       const shareRes = await rushApi.getAdminShareEarn(adminToken).catch(() => null);
       if (shareRes?.data) setShareEarnData(shareRes.data);
+
+      // 11. Promotional Banners
+      const bannersRes = await rushApi.getAdminBanners(adminToken).catch(() => null);
+      if (bannersRes?.banners) setPromoBanners(bannersRes.banners);
     } catch (err: any) {
       console.error('Error fetching admin data:', err);
       showToast('Some admin modules failed to load. Retrying...', 'error');
@@ -538,13 +550,53 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
         rates: ratesForm
       });
       syncPlatformSettingsToFirestore(res?.config || settingsForm, res?.rates || ratesForm).catch(() => {});
-      showToast('Platform settings & RP exchange rates saved successfully!');
+      showToast('DMAPAY platform settings, commission rates & limits saved!');
       fetchAllData();
       if (onRefreshData) onRefreshData();
     } catch (err: any) {
       showToast(err.message || 'Failed to save settings', 'error');
     } finally {
       setIsSavingSettings(false);
+    }
+  };
+
+  const handleAddPromoBanner = () => {
+    setPromoBanners((prev) => [
+      ...prev,
+      {
+        id: `banner_${Date.now()}`,
+        title: 'New DMAPAY Campaign',
+        subtitle: 'Instant IToken rewards on verified UPI and USDT orders.',
+        badgeText: 'DMAPAY',
+        ctaLabel: 'Explore Now',
+        ctaTab: 'buy',
+        isActive: true,
+        sortOrder: prev.length + 1,
+        createdAt: new Date().toISOString()
+      }
+    ]);
+  };
+
+  const handleUpdatePromoBanner = (id: string, patch: Partial<PromoBannerItem>) => {
+    setPromoBanners((prev) => prev.map((b) => (b.id === id ? { ...b, ...patch } : b)));
+  };
+
+  const handleDeletePromoBanner = (id: string) => {
+    setPromoBanners((prev) => prev.filter((b) => b.id !== id));
+  };
+
+  const handleSavePromoBanners = async () => {
+    setIsSavingBanners(true);
+    try {
+      const normalized = promoBanners.map((b, idx) => ({ ...b, sortOrder: idx + 1 }));
+      const res = await rushApi.saveAdminBanners(adminToken, normalized);
+      if (res?.banners) setPromoBanners(res.banners);
+      showToast('Promotional banners published to DMAPAY Home!');
+      if (onRefreshData) onRefreshData();
+    } catch (err: any) {
+      showToast(err.message || 'Failed to save banners', 'error');
+    } finally {
+      setIsSavingBanners(false);
     }
   };
 
@@ -675,7 +727,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
       (u.wallet.totalWithdrawnPaise / 100).toFixed(2),
       u.profile.createdAt
     ]);
-    downloadCSV(`razypay-users-${new Date().toISOString().slice(0, 10)}.csv`, [headers.join(','), ...rows.map((r) => r.join(','))].join('\n'));
+    downloadCSV(`dmapay-users-${new Date().toISOString().slice(0, 10)}.csv`, [headers.join(','), ...rows.map((r) => r.join(','))].join('\n'));
   };
 
   const exportBuyOrdersCSV = () => {
@@ -691,7 +743,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
       o.status,
       o.createdAt
     ]);
-    downloadCSV(`razypay-buy-orders-${new Date().toISOString().slice(0, 10)}.csv`, [headers.join(','), ...rows.map((r) => r.join(','))].join('\n'));
+    downloadCSV(`dmapay-buy-orders-${new Date().toISOString().slice(0, 10)}.csv`, [headers.join(','), ...rows.map((r) => r.join(','))].join('\n'));
   };
 
   const exportPayoutsCSV = () => {
@@ -712,7 +764,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
         w.createdAt
       ];
     });
-    downloadCSV(`razypay-payouts-${new Date().toISOString().slice(0, 10)}.csv`, [headers.join(','), ...rows.map((r) => r.join(','))].join('\n'));
+    downloadCSV(`dmapay-payouts-${new Date().toISOString().slice(0, 10)}.csv`, [headers.join(','), ...rows.map((r) => r.join(','))].join('\n'));
   };
 
   // --- FILTERED DATA SETS ---
@@ -825,17 +877,15 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
         {/* Brand Header */}
         <div className="h-18 px-5 flex items-center justify-between border-b border-blue-500/15 bg-gradient-to-r from-blue-950/40 via-transparent to-transparent">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 via-indigo-600 to-cyan-400 flex items-center justify-center shadow-lg shadow-blue-500/25">
-              <ShieldAlert className="w-5 h-5 text-white" />
-            </div>
+            <DmapayLogo src={platformConfig?.logoUrl} size="md" />
             <div>
               <div className="flex items-center gap-1.5">
-                <span className="font-black text-lg tracking-wider text-white">RAZY PAY</span>
+                <span className="font-black text-lg tracking-wider text-white">DMAPAY</span>
                 <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-400 border border-blue-500/30">
                   ADMIN
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400 font-mono tracking-tight">V3.0 Financial Engine</p>
+              <p className="text-[11px] text-slate-400 font-mono tracking-tight">DMAPAY Financial Engine</p>
             </div>
           </div>
           <button
@@ -1143,7 +1193,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                 {activeTab.replace('_', ' ')}
                 <span className="hidden sm:inline-block w-1.5 h-1.5 rounded-full bg-blue-500" />
                 <span className="hidden sm:inline-block text-xs font-normal text-slate-400">
-                  Razy Pay Autonomous Operations
+                  DMAPAY Operations Console
                 </span>
               </h1>
             </div>
@@ -1164,7 +1214,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
             {/* Admin Badge */}
             <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-gradient-to-r from-blue-950/60 to-indigo-950/60 border border-blue-500/30 text-xs text-blue-200">
               <div className="w-2 h-2 rounded-full bg-blue-400" />
-              <span className="font-semibold hidden sm:inline">razypay@admin</span>
+              <span className="font-semibold hidden sm:inline">dmapay@admin</span>
               <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300">
                 SuperAdmin
               </span>
@@ -2395,7 +2445,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                     {platformConfig?.depositUpiId || 'razypy@ptyes'}
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Merchant Name: <span className="text-slate-200 font-semibold">{platformConfig?.merchantName || 'Razy Pay Global Services'}</span>
+                    Merchant Name: <span className="text-slate-200 font-semibold">{platformConfig?.merchantName || 'DMAPAY Financial Services'}</span>
                   </p>
                 </div>
 
@@ -2663,7 +2713,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                       <label className="text-xs font-semibold text-slate-300 block mb-1">Min Buy INR</label>
                       <input
                         type="number"
-                        value={settingsForm.minDepositInr ?? 100}
+                        value={settingsForm.minDepositInr ?? 200}
                         onChange={(e) => setSettingsForm({ ...settingsForm, minDepositInr: parseInt(e.target.value) })}
                         className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs font-mono text-white"
                       />
@@ -2712,6 +2762,85 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   </div>
                 </div>
 
+                {/* 2B. DMAPAY Reward & 3-Level Commission Settings */}
+                <div className="p-6 rounded-3xl bg-[#090e1c] border border-blue-500/20 space-y-4">
+                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <Share2 className="w-5 h-5 text-cyan-400" />
+                    DMAPAY Buy Reward & 3-Level Team Commission Settings
+                  </h3>
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+                    <div>
+                      <label className="text-xs font-semibold text-slate-300 block mb-1">Buy Reward %</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        max="25"
+                        value={settingsForm.buyRewardPercent ?? 5.6}
+                        onChange={(e) =>
+                          setSettingsForm({ ...settingsForm, buyRewardPercent: parseFloat(e.target.value) || 0 })
+                        }
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs font-mono text-emerald-400 font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-slate-300 block mb-1">USDT Rate (₹)</label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="1"
+                        value={settingsForm.usdtRateInr ?? 92}
+                        onChange={(e) =>
+                          setSettingsForm({ ...settingsForm, usdtRateInr: parseFloat(e.target.value) || 92 })
+                        }
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs font-mono text-blue-400 font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-slate-300 block mb-1">Level 1 Comm %</label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        max="10"
+                        value={settingsForm.teamLevel1Percent ?? 0.3}
+                        onChange={(e) =>
+                          setSettingsForm({ ...settingsForm, teamLevel1Percent: parseFloat(e.target.value) || 0 })
+                        }
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-slate-300 block mb-1">Level 2 Comm %</label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        max="10"
+                        value={settingsForm.teamLevel2Percent ?? 0.2}
+                        onChange={(e) =>
+                          setSettingsForm({ ...settingsForm, teamLevel2Percent: parseFloat(e.target.value) || 0 })
+                        }
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-slate-300 block mb-1">Level 3 Comm %</label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        max="10"
+                        value={settingsForm.teamLevel3Percent ?? 0.1}
+                        onChange={(e) =>
+                          setSettingsForm({ ...settingsForm, teamLevel3Percent: parseFloat(e.target.value) || 0 })
+                        }
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs font-mono text-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 {/* 3. Legal Terms & Privacy Policy */}
                 <div className="p-6 rounded-3xl bg-[#090e1c] border border-blue-500/20 space-y-4">
                   <h3 className="text-base font-bold text-white flex items-center gap-2">
@@ -2752,6 +2881,147 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   </button>
                 </div>
               </form>
+
+              {/* 4. DMAPAY Promotional Banner Slider Management */}
+              <div className="p-6 rounded-3xl bg-[#090e1c] border border-blue-500/20 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-2">
+                      <ImageIcon className="w-5 h-5 text-sky-400" />
+                      Promotional Banner Management
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Control the automatic banner slider displayed at the top of the DMAPAY Home dashboard.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleAddPromoBanner}
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white flex items-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" /> Add Banner
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSavePromoBanners}
+                      disabled={isSavingBanners}
+                      className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-bold text-white disabled:opacity-50"
+                    >
+                      {isSavingBanners ? 'Publishing...' : 'Save Banners'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  {promoBanners.length === 0 ? (
+                    <div className="p-6 rounded-2xl bg-slate-900/70 border border-slate-800 text-center text-xs text-slate-400">
+                      No promotional banners configured yet. Click &ldquo;Add Banner&rdquo; to create one.
+                    </div>
+                  ) : (
+                    promoBanners.map((banner, index) => (
+                      <div
+                        key={banner.id}
+                        className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-blue-400">Banner #{index + 1}</span>
+                          <div className="flex items-center gap-3">
+                            <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={banner.isActive}
+                                onChange={(e) => handleUpdatePromoBanner(banner.id, { isActive: e.target.checked })}
+                                className="rounded border-slate-600"
+                              />
+                              Active
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePromoBanner(banner.id)}
+                              className="p-1.5 rounded-lg bg-rose-950/60 hover:bg-rose-900/80 text-rose-300"
+                              title="Delete Banner"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div>
+                            <label className="text-[11px] text-slate-400 block mb-1">Badge</label>
+                            <input
+                              type="text"
+                              value={banner.badgeText || ''}
+                              onChange={(e) => handleUpdatePromoBanner(banner.id, { badgeText: e.target.value })}
+                              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] text-slate-400 block mb-1">CTA Label</label>
+                            <input
+                              type="text"
+                              value={banner.ctaLabel || ''}
+                              onChange={(e) => handleUpdatePromoBanner(banner.id, { ctaLabel: e.target.value })}
+                              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] text-slate-400 block mb-1">Target Tab</label>
+                            <select
+                              value={banner.ctaTab || 'buy'}
+                              onChange={(e) =>
+                                handleUpdatePromoBanner(banner.id, {
+                                  ctaTab: e.target.value as PromoBannerItem['ctaTab']
+                                })
+                              }
+                              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white"
+                            >
+                              <option value="home">Home</option>
+                              <option value="buy">Buy</option>
+                              <option value="upi">UPI</option>
+                              <option value="team">Team</option>
+                              <option value="mine">Mine</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[11px] text-slate-400 block mb-1">Banner Title</label>
+                            <input
+                              type="text"
+                              value={banner.title}
+                              onChange={(e) => handleUpdatePromoBanner(banner.id, { title: e.target.value })}
+                              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] text-slate-400 block mb-1">Banner Subtitle</label>
+                            <input
+                              type="text"
+                              value={banner.subtitle}
+                              onChange={(e) => handleUpdatePromoBanner(banner.id, { subtitle: e.target.value })}
+                              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="text-[11px] text-slate-400 block mb-1">Banner Image URL (Optional)</label>
+                          <input
+                            type="text"
+                            value={banner.imageUrl || ''}
+                            placeholder="/assets/aistudio/... or https://..."
+                            onChange={(e) => handleUpdatePromoBanner(banner.id, { imageUrl: e.target.value })}
+                            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-white"
+                          />
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
@@ -2913,7 +3183,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                         `"${l.details.replace(/"/g, '""')}"`
                       ]);
                       downloadCSV(
-                        `razypay-audit-logs-${new Date().toISOString().slice(0, 10)}.csv`,
+                        `dmapay-audit-logs-${new Date().toISOString().slice(0, 10)}.csv`,
                         [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
                       );
                     }}
@@ -4316,7 +4586,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                   type="email"
                   value={newStaffEmail}
                   onChange={(e) => setNewStaffEmail(e.target.value)}
-                  placeholder="rahul@razypay.network"
+                  placeholder="rahul@dmapay.in"
                   required
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
                 />

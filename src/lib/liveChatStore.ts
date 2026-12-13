@@ -37,29 +37,29 @@ interface LiveChatDatabase {
 const DEFAULT_AGENTS: ChatAgentProfile[] = [
   {
     id: 'agent_priya',
-    name: 'RAZY PAY Agent Support',
+    name: 'DMAPAY Support Desk',
     roleTitle: 'Senior Support Specialist',
-    avatarInitials: 'RP',
-    avatarColor: '#2563eb',
-    isOnline: true,
+    avatarInitials: 'DM',
+    avatarColor: '#1689DC',
+    isOnline: false,
     lastSeenAt: new Date().toISOString()
   },
   {
     id: 'agent_rohan',
-    name: 'Rohan Verma',
-    roleTitle: 'Payments & Settlement Desk',
-    avatarInitials: 'RV',
-    avatarColor: '#059669',
-    isOnline: true,
+    name: 'DMAPAY Payments Desk',
+    roleTitle: 'UPI & Settlement Specialist',
+    avatarInitials: 'DP',
+    avatarColor: '#087ACB',
+    isOnline: false,
     lastSeenAt: new Date().toISOString()
   },
   {
     id: 'agent_ananya',
-    name: 'Ananya Patel',
-    roleTitle: 'Account Security Desk',
-    avatarInitials: 'AP',
-    avatarColor: '#4f46e5',
-    isOnline: true,
+    name: 'DMAPAY Security Desk',
+    roleTitle: 'Account & Verification Specialist',
+    avatarInitials: 'DS',
+    avatarColor: '#172033',
+    isOnline: false,
     lastSeenAt: new Date().toISOString()
   }
 ];
@@ -124,11 +124,11 @@ class LiveChatStore {
           const loadedAgents: ChatAgentProfile[] =
             Array.isArray(parsed.agents) && parsed.agents.length > 0
               ? parsed.agents.map((a: ChatAgentProfile) => {
-                  if (a.id === 'agent_priya' || a.name === 'Priya Sharma') {
-                    if (a.name !== 'RAZY PAY Agent Support' || a.avatarInitials !== 'RP') {
+                  if (a.id === 'agent_priya' || a.name === 'Priya Sharma' || a.name === 'RAZY PAY Agent Support') {
+                    if (a.name !== 'DMAPAY Support Desk' || a.avatarInitials !== 'DM') {
                       migrated = true;
                     }
-                    return { ...a, name: 'RAZY PAY Agent Support', avatarInitials: 'RP' };
+                    return { ...a, name: 'DMAPAY Support Desk', avatarInitials: 'DM', avatarColor: '#1689DC' };
                   }
                   return a;
                 })
@@ -136,9 +136,14 @@ class LiveChatStore {
 
           const conversations: Record<string, ChatConversation> = parsed.conversations || {};
           for (const conv of Object.values(conversations)) {
-            if (conv && (conv.assignedAgentId === 'agent_priya' || conv.assignedAgentName === 'Priya Sharma')) {
-              if (conv.assignedAgentName !== 'RAZY PAY Agent Support') {
-                conv.assignedAgentName = 'RAZY PAY Agent Support';
+            if (
+              conv &&
+              (conv.assignedAgentId === 'agent_priya' ||
+                conv.assignedAgentName === 'Priya Sharma' ||
+                conv.assignedAgentName === 'RAZY PAY Agent Support')
+            ) {
+              if (conv.assignedAgentName !== 'DMAPAY Support Desk') {
+                conv.assignedAgentName = 'DMAPAY Support Desk';
                 migrated = true;
               }
             }
@@ -160,12 +165,15 @@ class LiveChatStore {
               return true;
             });
             for (const msg of filtered) {
-              if (msg.senderName === 'Priya Sharma') {
-                msg.senderName = 'RAZY PAY Agent Support';
+              if (msg.senderName === 'Priya Sharma' || msg.senderName === 'RAZY PAY Agent Support') {
+                msg.senderName = 'DMAPAY Support Desk';
                 migrated = true;
               }
-              if (typeof msg.body === 'string' && msg.body.includes('Priya Sharma')) {
-                msg.body = msg.body.replace(/Priya Sharma/g, 'RAZY PAY Agent Support');
+              if (typeof msg.body === 'string' && (msg.body.includes('Priya Sharma') || msg.body.includes('RAZY PAY'))) {
+                msg.body = msg.body
+                  .replace(/Priya Sharma/g, 'DMAPAY Support Desk')
+                  .replace(/RAZY PAY Agent Support/g, 'DMAPAY Support Desk')
+                  .replace(/RAZY PAY/g, 'DMAPAY');
                 migrated = true;
               }
             }

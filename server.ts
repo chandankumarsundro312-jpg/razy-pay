@@ -55,17 +55,17 @@ interface ChandanStoreDatabase {
 }
 
 const DEFAULT_QR_SETTINGS: QrSettings = {
-  upiId: "razypy@ptyes",
-  merchantName: "Razy Pay Official",
+  upiId: "",
+  merchantName: "DMAPAY Official",
   paymentLink: "",
   lastUpdated: new Date().toISOString()
 };
 
 const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
-  storeName: "RAZY PAY",
-  tagline: "High-Performance Financial Operating System & Verified Settlement",
+  storeName: "DMAPAY",
+  tagline: "Modern Fintech Platform for Verified IToken & UPI Settlements",
   supportPhone: "+91 9572918366",
-  supportEmail: "support@razypay.network",
+  supportEmail: "support@dmapay.in",
   supportAddress: "Financial District, Mumbai, India",
   platformFee: 0,
   deliveryFee: 0
@@ -692,7 +692,7 @@ function resolvePublicHostUrl(req?: Request): string {
     const host = (req.headers["x-forwarded-host"] as string)?.split(",")[0]?.trim() || req.get("host");
     if (host) return `${proto}://${host}`;
   }
-  return "https://razypay.in";
+  return "https://dmapay.in";
 }
 
 function isVerifiedPaidAmount(orderInrPaise: number, gatewayActualInr?: number): boolean {
@@ -717,12 +717,12 @@ app.get("/api/health", async (_req: Request, res: Response) => {
 
 // Welcome Endpoint matching matcher: '/welcome' and '/api/welcome'
 const welcomeHandler = (_req: Request, res: Response) => {
-  const greeting = process.env.GLOBAL_GREETING || "Welcome to RAZY PAY Financial Operating System";
+  const greeting = process.env.GLOBAL_GREETING || "Welcome to DMAPAY Financial Operating System";
   res.json({
     success: true,
     greeting,
-    brand: "RAZY PAY",
-    tagline: "High-Performance Financial Operating System & Verified Settlement",
+    brand: "DMAPAY",
+    tagline: "Modern Fintech Platform for Verified IToken & UPI Settlements",
     timestamp: new Date().toISOString()
   });
 };
@@ -768,12 +768,12 @@ app.post("/api/payment-gateway/create-order", requireRushUser, async (req: Reque
     const payinResult = await createSunPayPayinOrder({
       merchantOrderNo,
       amountInr: numericAmount,
-      payinName: customerName || user?.profile?.fullName || "RAZY PAY Customer",
+      payinName: customerName || user?.profile?.fullName || "DMAPAY Customer",
       payinPhone: customerPhone || user?.profile?.mobile || "9876543210",
-      payinEmail: customerEmail || user?.profile?.email || "support@razypay.network",
+      payinEmail: customerEmail || user?.profile?.email || "support@dmapay.in",
       notifyUrl,
       returnUrl,
-      mark: "RAZY PAY Buy RP Collection"
+      mark: "DMAPAY Buy IToken Collection"
     });
 
     if (payinResult.success && payinResult.cashierUrl) {
@@ -1622,23 +1622,32 @@ app.post("/api/rush/user/wallet-settings", requireRushUser, async (req: Request,
     const user = (req as any).rushUser;
     const { upiId, upiHolderName, bankAccount, savedWallets, deleteWalletId, transactionPin, pin } = req.body || {};
 
-    const isSavingUpi = typeof upiId === 'string' && upiId.trim().length > 0;
-    if (isSavingUpi) {
+    const existingSaved = Array.isArray(user.profile.savedWallets) ? user.profile.savedWallets : [];
+    const existingSet = new Set(existingSaved.map((w: any) => `${w.type}:${String(w.accountIdentifier || '').trim().toLowerCase()}`));
+    if (user.profile.upiId) {
+      existingSet.add(`upi:${String(user.profile.upiId).trim().toLowerCase()}`);
+    }
+
+    const incomingSaved = Array.isArray(savedWallets) ? savedWallets : [];
+    const addsOrModifiesUpi =
+      (typeof upiId === 'string' && upiId.trim().length > 0 && !existingSet.has(`upi:${upiId.trim().toLowerCase()}`)) ||
+      incomingSaved.some(
+        (w: any) => w?.type === 'upi' && !existingSet.has(`upi:${String(w.accountIdentifier || '').trim().toLowerCase()}`)
+      );
+
+    if (addsOrModifiesUpi) {
       if (!user.pinHash || !user.pinSalt) {
         await financialStore.ensureMobileHydratedFromCloud(user.profile.mobile, true).catch(() => {});
       }
-      if (!user.pinHash || !user.pinSalt) {
-        return res.status(400).json({
-          error: 'Please set your 6-digit Transaction Password in Mine first.'
-        });
+      if (user.pinHash && user.pinSalt) {
+        const cleanedPin = String(transactionPin ?? pin ?? '').trim();
+        if (!/^\d{6}$/.test(cleanedPin)) {
+          return res.status(400).json({
+            error: 'Please enter your 6-digit Transaction Password to save UPI details.'
+          });
+        }
+        financialStore.verifyTransactionPin(user.profile.id, cleanedPin);
       }
-      const cleanedPin = String(transactionPin ?? pin ?? '').trim();
-      if (!/^\d{6}$/.test(cleanedPin)) {
-        return res.status(400).json({
-          error: 'Please enter your 6-digit Transaction Password to save UPI details.'
-        });
-      }
-      financialStore.verifyTransactionPin(user.profile.id, cleanedPin);
     }
 
     const updatedProfile = financialStore.updateUserSettlementWallet(user.profile.id, {
@@ -1677,57 +1686,88 @@ app.delete("/api/rush/user/wallet-settings/:walletId", requireRushUser, async (r
   }
 });
 
-// 6. Create Buy Order (INR -> Units) + Auto-Generate SunPay Cashier Payin Link
+// 6. Create Buy Order (INR -> IToken) strictly via Official Payment Gateway for INR
 app.post("/api/rush/orders/buy", requireRushUser, async (req: Request, res: Response) => {
   try {
     const user = (req as any).rushUser;
-    const { amountInr, paymentMethod, notes, planLevel } = req.body;
+    const { amountInr, notes, planLevel, channel, offerCode, idempotencyKey } = req.body;
     const numericAmount = Number(amountInr);
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
       return res.status(400).json({ error: 'Valid purchase amount in INR is required.' });
     }
 
+    const resolvedChannel: 'upi' | 'usdt' = channel === 'usdt' ? 'usdt' : 'upi';
+
+    if (resolvedChannel === 'usdt') {
+      return res.status(503).json({
+        error: 'USDT channel is currently under maintenance. Please use the UPI channel.'
+      });
+    }
+
+    if (!isSunPayConfigured()) {
+      return res.status(503).json({
+        error: 'INR Payment Gateway is not configured on the server. Manual UPI ID and QR payments are disabled.'
+      });
+    }
+
     let order = financialStore.createBuyOrder({
       userId: user.profile.id,
       inrAmountPaise: Math.round(numericAmount * 100),
-      paymentMethod: paymentMethod || 'upi_qr',
+      paymentMethod: 'gateway',
       notes,
-      planLevel
+      planLevel,
+      channel: 'upi',
+      offerCode,
+      idempotencyKey
     });
 
-    // If SunPay / SilkPay Merchant API is configured, generate live cashier URL immediately
-    if (isSunPayConfigured()) {
-      const hostUrl = resolvePublicHostUrl(req);
-      const payinRes = await createSunPayPayinOrder({
-        merchantOrderNo: order.id,
-        amountInr: numericAmount,
-        payinName: user.profile.fullName || 'RAZY PAY User',
-        payinPhone: user.profile.mobile || '9876543210',
-        payinEmail: user.profile.email || 'support@razypay.network',
-        notifyUrl: `${hostUrl}/api/payin-webhook`,
-        returnUrl: `${hostUrl}/?payment=success&orderId=${encodeURIComponent(order.id)}`,
-        mark: `RAZY PAY Buy RP (${planLevel || 'L1'})`
+    // For INR Buy orders, generate a live Payment Gateway checkout session (no manual UPI ID or QR)
+    if (order.cashierUrl || order.upiIntentUrl) {
+      // Idempotent retry hit an already-initialized gateway order
+      return res.status(200).json({
+        success: true,
+        message: 'Order ready with Payment Gateway checkout.',
+        order,
+        gatewayConfigured: true,
+        gatewayActive: true,
+        serverNow: new Date().toISOString()
       });
-
-      if (payinRes.success && (payinRes.cashierUrl || payinRes.upiIntentUrl)) {
-        const updated = financialStore.attachGatewayPayinDetails(order.id, {
-          gatewayOrderId: payinRes.gatewayOrderNo || order.id,
-          cashierUrl: payinRes.cashierUrl,
-          upiIntentUrl: payinRes.upiIntentUrl,
-          upiApps: payinRes.upiApps,
-          gatewayProvider: 'SilkPay'
-        });
-        if (updated) order = updated;
-      }
     }
+
+    const hostUrl = resolvePublicHostUrl(req);
+    const payinRes = await createSunPayPayinOrder({
+      merchantOrderNo: order.id,
+      amountInr: numericAmount,
+      payinName: user.profile.fullName || 'DMAPAY User',
+      payinPhone: user.profile.mobile || '9876543210',
+      payinEmail: user.profile.email || 'support@dmapay.in',
+      notifyUrl: `${hostUrl}/api/payin-webhook`,
+      returnUrl: `${hostUrl}/?payment=success&orderId=${encodeURIComponent(order.id)}`,
+      mark: `DMAPAY Buy IToken (INR Gateway)`
+    });
+
+    if (!payinRes.success || (!payinRes.cashierUrl && !payinRes.upiIntentUrl)) {
+      const errMsg = payinRes.error || 'Payment gateway could not initialize checkout. Please try again.';
+      financialStore.discardFailedGatewayInitOrder(order.id, errMsg);
+      return res.status(502).json({
+        error: errMsg
+      });
+    }
+
+    const updated = financialStore.attachGatewayPayinDetails(order.id, {
+      gatewayOrderId: payinRes.gatewayOrderNo || order.id,
+      cashierUrl: payinRes.cashierUrl,
+      upiIntentUrl: payinRes.upiIntentUrl,
+      upiApps: payinRes.upiApps,
+      gatewayProvider: 'SilkPay'
+    });
+    if (updated) order = updated;
 
     await financialStore.flushCloudSyncNow(1000).catch(() => {});
 
     res.status(201).json({
       success: true,
-      message: order.cashierUrl || order.upiIntentUrl
-        ? 'Order created with live SilkPay UPI checkout!'
-        : 'Buy order created successfully',
+      message: 'Order created with live Payment Gateway checkout!',
       order,
       gatewayConfigured: isSunPayConfigured(),
       gatewayActive: Boolean(order.cashierUrl || order.upiIntentUrl),
@@ -1808,7 +1848,7 @@ app.post("/api/rush/orders/:id/check-gateway-status", requireRushUser, async (re
         isPaid: true,
         autoApproved: true,
         order: completedOrder,
-        message: `🎉 Payment verified automatically via Gateway! Wallet credited with +9% bonus.`
+        message: `🎉 Payment verified automatically via Gateway! Wallet credited with +${completedOrder.rewardPercent ?? 5.6}% bonus.`
       });
     }
 
@@ -2205,8 +2245,110 @@ app.get(["/api/rush/public/info", "/api/rush/public-info"], (_req: Request, res:
   res.json({
     success: true,
     rates: overview.rates,
-    config: overview.config
+    config: overview.config,
+    banners: financialStore.getPromoBanners(false)
   });
+});
+
+// 9a. DMAPAY Marketplace Offers (Dynamic Server-Calculated Buy Offers for UPI & USDT)
+app.get("/api/rush/marketplace/offers", (req: Request, res: Response) => {
+  try {
+    const channel = String(req.query.channel || 'upi').toLowerCase() === 'usdt' ? 'usdt' : 'upi';
+    const overview = financialStore.getPlatformOverview();
+    if (channel === 'usdt') {
+      return res.json({
+        success: true,
+        channel: 'usdt',
+        maintenance: true,
+        maintenanceMessage: 'USDT channel is currently under maintenance. Please use the UPI channel.',
+        rewardPercent: Number(overview.config?.buyRewardPercent ?? 5.6),
+        usdtRateInr: Number(overview.config?.usdtRateInr ?? 92),
+        minOrderInr: Math.max(200, Number(overview.config?.minDepositInr ?? 200)),
+        maxOrderInr: 20000,
+        offers: []
+      });
+    }
+    const offers = financialStore.getMarketplaceOffers(channel);
+    res.json({
+      success: true,
+      channel,
+      maintenance: false,
+      rewardPercent: Number(overview.config?.buyRewardPercent ?? 5.6),
+      usdtRateInr: Number(overview.config?.usdtRateInr ?? 92),
+      minOrderInr: Math.max(200, Number(overview.config?.minDepositInr ?? 200)),
+      maxOrderInr: 20000,
+      offers
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load marketplace offers' });
+  }
+});
+
+// 9a-2. User Order Size & Auto-Selling Preference
+app.post("/api/rush/user/order-size", requireRushUser, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const { minInr, maxInr, autoSellingEnabled } = req.body || {};
+    const preference = financialStore.updateOrderSizePreference(user.profile.id, {
+      minInr: minInr !== undefined ? Number(minInr) : undefined,
+      maxInr: maxInr !== undefined ? Number(maxInr) : undefined,
+      autoSellingEnabled: typeof autoSellingEnabled === 'boolean' ? autoSellingEnabled : undefined
+    });
+    await financialStore.flushCloudSyncNow(800).catch(() => {});
+    res.json({
+      success: true,
+      preference,
+      message: 'Order size preferences saved successfully.'
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to save order size preferences' });
+  }
+});
+
+// 9a-3. Internal IToken Transfer (Server-Verified Atomic Ledger)
+app.post("/api/rush/user/transfer-itoken", requireRushUser, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const { recipientIdentifier, amountInr, pin, note, idempotencyKey } = req.body || {};
+    const result = financialStore.transferItoken(user.profile.id, {
+      recipientIdentifier: String(recipientIdentifier || ''),
+      amountInr: Number(amountInr),
+      pin: pin !== undefined ? String(pin) : undefined,
+      note: note !== undefined ? String(note) : undefined,
+      idempotencyKey: idempotencyKey !== undefined ? String(idempotencyKey) : undefined
+    });
+    await financialStore.flushCloudSyncNow(1000).catch(() => {});
+    res.status(201).json({
+      success: true,
+      message: 'IToken transferred successfully.',
+      transfer: result.transfer,
+      wallet: result.senderWallet
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to transfer IToken' });
+  }
+});
+
+// 9a-4. 3-Level Team & Commission Dashboard Summary
+app.get("/api/rush/user/team", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const teamSummary = financialStore.getUserTeamSummary(user.profile.id);
+    res.json({ success: true, teamSummary });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load team data' });
+  }
+});
+
+// 9a-5. User Dynamic Announcements
+app.get("/api/rush/user/announcements", requireRushUser, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).rushUser;
+    const announcements = financialStore.getUserAnnouncements(user.profile.id);
+    res.json({ success: true, announcements });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load announcements' });
+  }
 });
 
 // 9b. Android APK Download Discovery & Stream Endpoints
@@ -2752,6 +2894,29 @@ app.post("/api/rush/admin/rates", requireAdmin, (req: Request, res: Response) =>
   }
 });
 
+// 7b. Promo Banner Management (Admin)
+app.get("/api/rush/admin/banners", requireAdmin, (_req: Request, res: Response) => {
+  try {
+    res.json({ success: true, banners: financialStore.getPromoBanners(true) });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load banners' });
+  }
+});
+
+app.put("/api/rush/admin/banners", requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const { banners, adminName } = req.body || {};
+    if (!Array.isArray(banners)) {
+      return res.status(400).json({ error: 'banners array is required' });
+    }
+    const saved = financialStore.savePromoBanners(banners, adminName || 'SuperAdmin');
+    await financialStore.flushCloudSyncNow(800).catch(() => {});
+    res.json({ success: true, banners: saved, message: 'Promotional banners updated.' });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to save banners' });
+  }
+});
+
 // 8. Notifications
 app.get("/api/rush/admin/notifications", requireAdmin, (_req: Request, res: Response) => {
   try {
@@ -3277,6 +3442,21 @@ function getOnlineCustomerKeys(): Set<string> {
   return keys;
 }
 
+function getConnectedAgentCount(): number {
+  let count = 0;
+  for (const client of chatClients) {
+    if (client.role === 'agent' && client.ws.readyState === WebSocket.OPEN) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+// Honest live presence: only report online when at least one real support agent WebSocket is connected
+function isRealSupportOnline(): boolean {
+  return getConnectedAgentCount() > 0;
+}
+
 function sendWsEvent(ws: WebSocket, event: string, payload: unknown): void {
   if (ws.readyState !== WebSocket.OPEN) return;
   try {
@@ -3397,7 +3577,7 @@ app.post("/api/chat/session", async (req: Request, res: Response) => {
       conversation: enrichedConv,
       messages,
       agents: liveChatStore.getAgents(),
-      supportOnline: liveChatStore.isSupportOnline()
+      supportOnline: isRealSupportOnline()
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed to initialize live chat session' });
@@ -3419,14 +3599,14 @@ app.get("/api/chat/messages", async (req: Request, res: Response) => {
       conversation,
       messages,
       agents: liveChatStore.getAgents(),
-      supportOnline: liveChatStore.isSupportOnline()
+      supportOnline: isRealSupportOnline()
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed to load messages' });
   }
 });
 
-const LIVE_CHAT_CUSTOMER_MESSAGING_ALLOWED = false;
+const LIVE_CHAT_CUSTOMER_MESSAGING_ALLOWED = true;
 
 // Customer: Send real-time message (text + optional uploaded image attachments)
 app.post("/api/chat/messages", async (req: Request, res: Response) => {
@@ -3466,15 +3646,6 @@ app.post("/api/chat/messages", async (req: Request, res: Response) => {
       message: result.message,
       conversation: enrichedConv
     });
-
-    // Schedule automatic context-aware support reply (cancelled immediately if a human admin replies first)
-    scheduleCustomerAutoReply(
-      conversation.id,
-      result.message.body || '',
-      Array.isArray(result.message.attachments) ? result.message.attachments.length : 0,
-      identity.customerName,
-      enrichedConv.assignedAgentName
-    );
 
     res.status(201).json({
       success: true,
@@ -3564,9 +3735,9 @@ function buildAutoSupportReply(
     return `${greet}! Buy orders are verified 24/7 within 2–5 minutes after submitting your 12-digit UTR number. Please share your 12-digit UTR or upload a payment receipt screenshot using the image button below so we can verify and credit your wallet right away.`;
   }
 
-  // 5. Daily Login ₹5 / Bonus ₹30 / Reward
-  if (/daily|login|check.?in|reward|bonus|30|5/i.test(lower)) {
-    return `${greet}! New accounts receive a ₹30 welcome bonus automatically. The ₹5 Daily Login reward unlocks permanently after your 1st approved Buy deposit — simply tap Daily Login on the Home screen every day to claim ₹5 straight to your wallet.`;
+  // 5. Daily Login ₹5 / Bonus ₹90 / Reward
+  if (/daily|login|check.?in|reward|bonus|90|30|5/i.test(lower)) {
+    return `${greet}! New accounts receive a ₹90 welcome bonus automatically. The ₹5 Daily Login reward unlocks permanently after your 1st approved Buy deposit — simply tap Daily Login on the Home screen every day to claim ₹5 straight to your wallet.`;
   }
 
   // 6. Referral / Invite / Team / Commission
@@ -3598,9 +3769,9 @@ function scheduleCustomerAutoReply(
   cancelPendingAutoReply(conversationId);
 
   const agentName =
-    assignedAgentName && assignedAgentName !== 'Priya Sharma'
+    assignedAgentName && assignedAgentName !== 'Priya Sharma' && assignedAgentName !== 'RAZY PAY Agent Support'
       ? assignedAgentName
-      : 'RAZY PAY Agent Support';
+      : 'DMAPAY Support Desk';
 
   const typingTimer = setTimeout(() => {
     broadcastToConversation(conversationId, 'typing', {
@@ -3722,7 +3893,7 @@ app.get("/api/admin/chat/overview", requireAdmin, (_req: Request, res: Response)
     success: true,
     conversations,
     agents: liveChatStore.getAgents(),
-    supportOnline: liveChatStore.isSupportOnline(),
+    supportOnline: isRealSupportOnline(),
     onlineCustomersCount: onlineKeys.size,
     totalUnread
   });
@@ -3755,7 +3926,7 @@ app.post("/api/admin/chat/conversations/:id/reply", requireAdmin, (req: Request,
     const senderName =
       typeof agentName === 'string' && agentName.trim()
         ? agentName.trim().slice(0, 60)
-        : conv.assignedAgentName || 'RAZY PAY Agent Support';
+        : conv.assignedAgentName || 'DMAPAY Support Desk';
 
     const result = liveChatStore.addMessage({
       conversationId: convId,
@@ -3947,11 +4118,16 @@ function attachLiveChatWebSocket(httpServer: http.Server): WebSocketServer {
         });
 
         const onlineKeys = getOnlineCustomerKeys();
+        const nowOnline = isRealSupportOnline();
         sendWsEvent(ws, 'init', {
           conversations: liveChatStore.listConversations(onlineKeys),
           agents: liveChatStore.getAgents(),
-          supportOnline: liveChatStore.isSupportOnline(),
+          supportOnline: nowOnline,
           onlineCustomerKeys: Array.from(onlineKeys)
+        });
+        broadcastToAllChatClients('support:status', {
+          supportOnline: nowOnline,
+          agents: liveChatStore.getAgents()
         });
 
         ws.on('message', (raw) => {
@@ -3972,6 +4148,10 @@ function attachLiveChatWebSocket(httpServer: http.Server): WebSocketServer {
 
         ws.on('close', () => {
           chatClients.delete(client);
+          broadcastToAllChatClients('support:status', {
+            supportOnline: isRealSupportOnline(),
+            agents: liveChatStore.getAgents()
+          });
         });
         return;
       }
@@ -4033,7 +4213,7 @@ function attachLiveChatWebSocket(httpServer: http.Server): WebSocketServer {
         conversation: { ...conversation, isCustomerOnline: true },
         messages,
         agents: liveChatStore.getAgents(),
-        supportOnline: liveChatStore.isSupportOnline()
+        supportOnline: isRealSupportOnline()
       });
 
       broadcastToAgents('presence:update', {
@@ -4088,6 +4268,11 @@ async function startServer() {
   if (process.env.VERCEL) {
     return;
   }
+
+  // Ensure unknown /api/* paths always return structured JSON 404 instead of SPA HTML
+  app.all("/api/*", (_req: Request, res: Response) => {
+    return res.status(404).json({ success: false, error: "API endpoint not found." });
+  });
 
   let viteInstance: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
   let viteInitError: Error | null = null;
@@ -4219,7 +4404,7 @@ export class ErrorOverlay {
   });
 
   httpServer.listen(PORT, HOST, () => {
-    console.log(`🚀 RAZY PAY server & 24/7 Live Chat WebSocket hub running on http://${HOST}:${PORT}`);
+    console.log(`🚀 DMAPAY server & Live Support WebSocket hub running on http://${HOST}:${PORT}`);
   });
 
   let shuttingDown = false;
@@ -4266,7 +4451,7 @@ const isMainScript = !process.env.VERCEL && (
 
 if (isMainScript) {
   startServer().catch((err) => {
-    console.error("Fatal RAZY PAY server startup error:", err);
+    console.error("Fatal DMAPAY server startup error:", err);
     process.exit(1);
   });
 }

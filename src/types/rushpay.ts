@@ -42,6 +42,7 @@ export interface UserProfile {
     holderName?: string;
   };
   savedWallets?: RegisteredSettlementWallet[];
+  orderSizePreference?: UserOrderSizePreference;
   createdAt: string;
   lastLoginAt?: string;
   twoFactorEnabled: boolean;
@@ -76,7 +77,7 @@ export interface BuyOrder {
   unitsEstimated: number; // units received
   feePaise: number;
   netAmountPaise: number;
-  paymentMethod: 'razorpay' | 'upi_qr' | 'bank_transfer' | 'manual_review';
+  paymentMethod: 'gateway' | 'razorpay' | 'upi_qr' | 'bank_transfer' | 'manual_review';
   paymentReference?: string;
   gatewayOrderId?: string;
   gatewayPaymentId?: string;
@@ -103,6 +104,11 @@ export interface BuyOrder {
   approvedAt?: string;
   adminReviewer?: string;
   rejectedReason?: string;
+  channel?: 'upi' | 'usdt';
+  offerCode?: string;
+  rewardPercent?: number;
+  rewardPaise?: number;
+  idempotencyKey?: string;
 }
 
 export type PayoutStatus = 'pending' | 'under_review' | 'processing' | 'completed' | 'rejected' | 'failed' | 'cancelled';
@@ -158,6 +164,12 @@ export type LedgerEntryType =
   | 'ORDER_MILESTONE_REWARD'
   | 'DAILY_LOGIN_REWARD'
   | 'SHARE_EARN_REWARD'
+  | 'BUY_REWARD_BONUS'
+  | 'TEAM_L1_COMMISSION'
+  | 'TEAM_L2_COMMISSION'
+  | 'TEAM_L3_COMMISSION'
+  | 'ITOKEN_TRANSFER_OUT'
+  | 'ITOKEN_TRANSFER_IN'
   | 'FEE_DEBIT'
   | 'ADMIN_ADJUSTMENT';
 
@@ -247,6 +259,12 @@ export interface RushPayPlatformConfig {
   rebateLevelAPercent?: number;
   rebateLevelBPercent?: number;
   rebateLevelCPercent?: number;
+  buyRewardPercent?: number;
+  usdtRateInr?: number;
+  teamLevel1Percent?: number;
+  teamLevel2Percent?: number;
+  teamLevel3Percent?: number;
+  banners?: PromoBannerItem[];
 }
 
 export interface NotificationRecord {
@@ -477,5 +495,108 @@ export interface AdminShareEarnOverview {
   userSummaries: AdminShareUserSummary[];
   recentEvents: ShareEventRecord[];
 }
+
+export interface PromoBannerItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  badgeText?: string;
+  ctaLabel?: string;
+  ctaTab?: 'home' | 'buy' | 'upi' | 'team' | 'mine';
+  accentFrom?: string;
+  accentTo?: string;
+  imageUrl?: string;
+  isActive: boolean;
+  sortOrder: number;
+  createdAt: string;
+}
+
+export interface UserOrderSizePreference {
+  minInr: number;
+  maxInr: number;
+  autoSellingEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface MarketplaceOrderOffer {
+  id: string;
+  orderNumber: string;
+  channel: 'upi' | 'usdt';
+  priceInr: number;
+  pricePaise: number;
+  usdtAmount?: number;
+  rewardPercent: number;
+  rewardInr: number;
+  rewardPaise: number;
+  totalItoken: number;
+  totalItokenPaise: number;
+  category: '0-999' | '1000-2999' | '3000-4999' | '5000-7999' | '8000-9999' | '10000+';
+  paymentMethods: string[];
+}
+
+export interface ITokenTransferRecord {
+  id: string;
+  senderUserId: string;
+  senderName: string;
+  senderMobile: string;
+  recipientUserId: string;
+  recipientName: string;
+  recipientMobile: string;
+  amountPaise: number;
+  note?: string;
+  status: 'completed';
+  direction?: 'sent' | 'received';
+  createdAt: string;
+}
+
+export interface TeamLevelMember {
+  userId: string;
+  fullName: string;
+  maskedMobile: string;
+  level: 1 | 2 | 3;
+  joinedAt: string;
+  totalBuyPaise: number;
+  todayBuyPaise: number;
+  commissionGeneratedPaise: number;
+}
+
+export interface TeamCommissionEntry {
+  id: string;
+  level: 1 | 2 | 3;
+  fromUserId: string;
+  fromUserName: string;
+  orderId: string;
+  eligibleBuyPaise: number;
+  ratePercent: number;
+  commissionPaise: number;
+  createdAt: string;
+}
+
+export interface TeamDashboardSummary {
+  teamCount: number;
+  totalCommissionPaise: number;
+  myTotalProfitPaise: number;
+  todayTeamTopupsPaise: number;
+  todayDirectUsdtPaise: number;
+  rates: {
+    level1Percent: number;
+    level2Percent: number;
+    level3Percent: number;
+  };
+  level1: TeamLevelMember[];
+  level2: TeamLevelMember[];
+  level3: TeamLevelMember[];
+  commissionHistory: TeamCommissionEntry[];
+  referralActivity: Array<{
+    id: string;
+    type: 'signup' | 'commission';
+    level: 1 | 2 | 3;
+    memberName: string;
+    detail: string;
+    amountPaise?: number;
+    createdAt: string;
+  }>;
+}
+
 
 
