@@ -17,6 +17,8 @@ import {
 import { COMPREHENSIVE_PHONE_FLEET } from "./src/data/phoneFleet";
 import { financialStore } from "./src/lib/financialStore";
 import { liveChatStore } from "./src/lib/liveChatStore";
+
+liveChatStore.migrateCustomerUserIds(financialStore.getMigratedUserIdMap());
 import { saveUserToSupabase, isSupabaseConfigured } from "./src/lib/supabase";
 import {
   isSunPayConfigured,
@@ -2377,7 +2379,7 @@ function resolveApkSource(): { type: 'file'; filePath: string; filename: string 
   const envUrl = (
     process.env.APK_DOWNLOAD_URL ||
     process.env.RAZY_APK_URL ||
-    'https://github.com/razypay969/RAZYPAY.-/raw/refs/heads/main/app-release.apk'
+    'https://raw.githubusercontent.com/chandankumarsundro312-jpg/DMAPYA/refs/heads/main/app-release%20%283%29.apk'
   ).trim();
   if (envUrl) {
     try {

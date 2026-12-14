@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ArrowRight,
   Download,
   Copy,
   Check,
@@ -35,7 +34,7 @@ const LANDING_BANNERS = [
 ];
 
 const DEFAULT_APK_DOWNLOAD_LINK =
-  'https://github.com/razypay969/RAZYPAY.-/raw/refs/heads/main/app-release.apk';
+  'https://raw.githubusercontent.com/chandankumarsundro312-jpg/DMAPYA/refs/heads/main/app-release%20%283%29.apk';
 
 function getIncomingInviteCode(): { code: string; fromLink: boolean } {
   if (typeof window === 'undefined') return { code: '', fromLink: false };
@@ -225,9 +224,6 @@ export const RushLanding: React.FC<RushLandingProps> = ({
               <span className="font-display font-extrabold text-lg sm:text-xl tracking-tight text-[#172033]">
                 {brandName}
               </span>
-              <span className="text-[11px] font-semibold text-[#1689DC] mt-0.5">
-                IToken &amp; UPI Fintech
-              </span>
             </div>
           </div>
         </div>
@@ -236,45 +232,9 @@ export const RushLanding: React.FC<RushLandingProps> = ({
       <main className="flex-1 w-full">
         {/* Hero Band */}
         <section className="dma-gradient text-white">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-14">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-              <div className="lg:col-span-6 space-y-5">
-                <div className="flex flex-wrap items-center gap-3">
-                  <a
-                    href={apkDownloadUrl}
-                    download="DMAPAY.apk"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[48px] px-5 py-3 rounded-xl bg-[#172033]/25 hover:bg-[#172033]/35 text-white border border-white/20 font-semibold text-sm inline-flex items-center gap-2 transition-colors"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Download APK</span>
-                  </a>
-                </div>
-
-                {incomingInvite.fromLink && incomingInvite.code && (
-                  <div className="mt-4 max-w-sm rounded-2xl bg-white/15 border border-white/25 px-4 py-3 flex items-center justify-between gap-3">
-                    <div>
-                      <div className="text-[11px] font-semibold text-white/80 uppercase tracking-wider">
-                        Invitation Code Applied
-                      </div>
-                      <div className="font-mono-num font-bold text-base text-white mt-0.5">
-                        {incomingInvite.code}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleCopyReferralCode}
-                      className="min-h-[36px] px-3 rounded-lg bg-white text-[#087ACB] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedCode ? 'Copied' : 'Copy'}</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="lg:col-span-6 space-y-2.5">
+          <div className="max-w-4xl mx-auto px-4 sm:px-6 py-7 sm:py-12">
+            <div className="space-y-5">
+              <div className="space-y-2.5">
                 {(() => {
                   const activeHero = LANDING_BANNERS[heroBannerIdx % LANDING_BANNERS.length];
                   return (
@@ -318,6 +278,40 @@ export const RushLanding: React.FC<RushLandingProps> = ({
                   );
                 })()}
               </div>
+
+              <div className="flex justify-center pt-1">
+                <a
+                  href={apkDownloadUrl}
+                  download="DMAPAY.apk"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full sm:max-w-md min-h-[60px] px-8 py-4 rounded-2xl bg-white hover:bg-[#F5F6FA] active:scale-[0.98] text-[#087ACB] shadow-xl font-display font-extrabold text-lg sm:text-xl flex items-center justify-center gap-3 transition-all"
+                >
+                  <Download className="w-6 h-6 shrink-0" />
+                  <span>Download APK</span>
+                </a>
+              </div>
+
+              {incomingInvite.fromLink && incomingInvite.code && (
+                <div className="mx-auto max-w-md rounded-2xl bg-white/15 border border-white/25 px-4 py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[11px] font-semibold text-white/80 uppercase tracking-wider">
+                      Invitation Code Applied
+                    </div>
+                    <div className="font-mono-num font-bold text-base text-white mt-0.5">
+                      {incomingInvite.code}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCopyReferralCode}
+                    className="min-h-[36px] px-3 rounded-lg bg-white text-[#087ACB] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedCode ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -364,26 +358,7 @@ export const RushLanding: React.FC<RushLandingProps> = ({
 
           {/* Transparent Commission Breakdown Card */}
           <div className="dma-card rounded-2xl p-5 sm:p-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#E8ECF2]">
-              <div>
-                <h2 className="font-display font-bold text-lg text-[#172033]">
-                  Transparent Referral Commission Structure
-                </h2>
-                <p className="text-xs sm:text-sm text-[#9299A5] mt-0.5">
-                  Calculated strictly from eligible, server-verified Buy transactions.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onOpenRegister}
-                className="min-h-[42px] px-4 rounded-xl bg-[#1689DC] hover:bg-[#087ACB] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
-              >
-                <span>Join DMAPAY</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3 pt-4">
+            <div className="grid grid-cols-3 gap-3">
               {[
                 { label: 'Level 1', rate: `${l1}%`, note: 'Direct Team' },
                 { label: 'Level 2', rate: `${l2}%`, note: '2nd Tier' },
@@ -404,27 +379,6 @@ export const RushLanding: React.FC<RushLandingProps> = ({
           </div>
         </section>
       </main>
-
-      <footer className="bg-white border-t border-[#E8ECF2] py-5 px-4 sm:px-6">
-        <div className="max-w-5xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#9299A5]">
-          <div className="flex items-center gap-2 font-semibold text-[#172033]">
-            <DmapayLogo src={config?.logoUrl} size="xs" />
-            <span>DMAPAY</span>
-          </div>
-          <div className="flex items-center gap-4">
-            <a
-              href={apkDownloadUrl}
-              download="DMAPAY.apk"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-semibold text-[#1689DC] hover:text-[#087ACB] inline-flex items-center gap-1"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Android APK</span>
-            </a>
-          </div>
-        </div>
-      </footer>
     </div>
   );
 };

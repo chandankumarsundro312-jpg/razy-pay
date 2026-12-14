@@ -12,7 +12,27 @@ export interface RegisteredSettlementWallet {
   accountIdentifier: string;
   holderName: string;
   mobileNumber?: string;
-  provider?: 'phonepe' | 'paytm' | 'mobikwik' | 'freecharge' | 'navi' | 'gpay' | 'bank';
+  provider?:
+    | 'paytm_business'
+    | 'phonepe_business'
+    | 'mobikwik'
+    | 'paytm'
+    | 'phonepe'
+    | 'freecharge'
+    | 'airtel'
+    | 'slice'
+    | 'induspay'
+    | 'amazon_pay'
+    | 'navi'
+    | 'moneyview'
+    | 'gpay_business'
+    | 'bharatpe_business'
+    | 'iob_upi_vyapar'
+    | 'utk'
+    | 'esaf_upi'
+    | 'jio_finance'
+    | 'gpay'
+    | 'bank';
   bankName?: string;
   ifsc?: string;
   isDefault?: boolean;

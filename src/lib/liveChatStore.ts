@@ -580,6 +580,47 @@ class LiveChatStore {
       ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
     return { filePath: resolvedPath, mimeType };
   }
+
+  public migrateCustomerUserIds(idMap: Record<string, string>): boolean {
+    if (!idMap || Object.keys(idMap).length === 0) return false;
+    let changed = false;
+
+    for (const [oldId, newId] of Object.entries(idMap)) {
+      if (!oldId || !newId || oldId === newId) continue;
+      const oldKey = `usr:${oldId}`;
+      const newKey = `usr:${newId}`;
+      if (this.db.customerKeyToConvId[oldKey]) {
+        const convId = this.db.customerKeyToConvId[oldKey];
+        if (!this.db.customerKeyToConvId[newKey]) {
+          this.db.customerKeyToConvId[newKey] = convId;
+        }
+        delete this.db.customerKeyToConvId[oldKey];
+        changed = true;
+      }
+    }
+
+    for (const conv of Object.values(this.db.conversations || {})) {
+      if (!conv) continue;
+      if (conv.customerUserId && idMap[conv.customerUserId]) {
+        const newId = idMap[conv.customerUserId];
+        conv.customerUserId = newId;
+        conv.customerKey = `usr:${newId}`;
+        changed = true;
+      } else if (conv.customerKey?.startsWith('usr:')) {
+        const rawUid = conv.customerKey.slice(4);
+        if (idMap[rawUid]) {
+          conv.customerUserId = idMap[rawUid];
+          conv.customerKey = `usr:${idMap[rawUid]}`;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      this.save();
+    }
+    return changed;
+  }
 }
 
 export const liveChatStore = new LiveChatStore();

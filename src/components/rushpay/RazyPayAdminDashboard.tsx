@@ -4470,7 +4470,7 @@ export function RazyPayAdminDashboard({ onClose, onRefreshData }: RazyPayAdminDa
                     type="text"
                     value={notifTargetUserId}
                     onChange={(e) => setNotifTargetUserId(e.target.value)}
-                    placeholder="e.g. usr_rush_demo_001"
+                    placeholder="e.g. 482915"
                     required
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white font-mono"
                   />

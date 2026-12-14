@@ -20,6 +20,7 @@ import {
   RegisteredSettlementWallet
 } from '../../types/rushpay';
 import { rushApi } from '../../utils/rushApi';
+import { LINK_UPI_APPS, LinkNewUpiScreen } from './LinkNewUpiScreen';
 
 interface DmapayUpiTabProps {
   profile: UserProfile;
@@ -29,14 +30,11 @@ interface DmapayUpiTabProps {
   onShowToast: (msg: string) => void;
 }
 
-const PROVIDERS: Array<{ id: RegisteredSettlementWallet['provider']; label: string }> = [
-  { id: 'phonepe', label: 'PhonePe' },
-  { id: 'gpay', label: 'Google Pay' },
-  { id: 'paytm', label: 'Paytm' },
-  { id: 'mobikwik', label: 'MobiKwik' },
-  { id: 'freecharge', label: 'Freecharge' },
-  { id: 'navi', label: 'Navi UPI' }
-];
+const PROVIDERS: Array<{ id: RegisteredSettlementWallet['provider']; label: string }> =
+  LINK_UPI_APPS.filter((app) => app.status !== 'unavailable').map((app) => ({
+    id: app.id,
+    label: app.name
+  }));
 
 const formatInr = (paise: number) =>
   (paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -50,6 +48,7 @@ export const DmapayUpiTab: React.FC<DmapayUpiTabProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'buy' | 'sell'>('buy');
   const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [linkScreenOpen, setLinkScreenOpen] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [editingWallet, setEditingWallet] = useState<RegisteredSettlementWallet | null>(null);
 
@@ -85,13 +84,8 @@ export const DmapayUpiTab: React.FC<DmapayUpiTabProps> = ({
       onShowToast('Only 1 UPI account can be linked. Edit or remove your existing UPI account.');
       return;
     }
-    setEditingWallet(null);
-    setUpiId('');
-    setHolderName(profile.fullName || '');
-    setProvider('phonepe');
-    setTransactionPin('');
-    setFormError(null);
-    setFormOpen(true);
+    setLinkScreenOpen(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const openEditModal = (wallet: RegisteredSettlementWallet) => {
@@ -234,6 +228,21 @@ export const DmapayUpiTab: React.FC<DmapayUpiTabProps> = ({
     }
   };
 
+  if (linkScreenOpen) {
+    return (
+      <LinkNewUpiScreen
+        profile={profile}
+        existingUpiWallets={upiWallets}
+        onBack={() => setLinkScreenOpen(false)}
+        onRefreshData={onRefreshData}
+        onLinkedSuccess={() => {
+          setLinkScreenOpen(false);
+          onShowToast('New UPI account linked successfully');
+        }}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -275,7 +284,7 @@ export const DmapayUpiTab: React.FC<DmapayUpiTabProps> = ({
             }`}
           >
             <Plus className="w-4 h-4" />
-            <span>{hasLinkedUpi ? '1 UPI Linked' : 'Link New UPI'}</span>
+            <span>{hasLinkedUpi ? '1 UPI Linked' : 'Add UPI'}</span>
           </button>
         </div>
 
@@ -296,7 +305,7 @@ export const DmapayUpiTab: React.FC<DmapayUpiTabProps> = ({
             <div className="space-y-1">
               <h2 className="font-display font-bold text-base text-[#172033]">No UPI linked yet</h2>
               <p className="text-xs text-[#9299A5]">
-                Tap Link New UPI above to add one.
+                Tap + Add UPI above to add one.
               </p>
             </div>
           </section>
@@ -487,13 +496,13 @@ export const DmapayUpiTab: React.FC<DmapayUpiTabProps> = ({
 
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-[#172033] block">UPI Provider</label>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-36 overflow-y-auto pr-0.5">
                   {PROVIDERS.map((p) => (
                     <button
                       key={p.id}
                       type="button"
                       onClick={() => setProvider(p.id)}
-                      className={`py-2 px-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                      className={`py-2 px-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer truncate ${
                         provider === p.id
                           ? 'bg-[#EBF5FD] border-[#1689DC] text-[#087ACB]'
                           : 'bg-[#F5F6FA] border-[#E8ECF2] text-[#5B6474]'

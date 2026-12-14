@@ -309,6 +309,269 @@ export class FinancialStore {
   private db: RushPayDatabase;
   private cloudReadyPromise: Promise<void>;
   private lastCloudRefreshMs = 0;
+  private migratedUserIdMap = new Map<string, string>();
+
+  private generateUniqueNumericUserId(): string {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const candidate = String(crypto.randomInt(100000, 1000000));
+      if (!this.db.users[candidate]) {
+        return candidate;
+      }
+    }
+    let n = crypto.randomInt(100000, 1000000);
+    for (let i = 0; i < 900000; i++) {
+      const candidate = String(n);
+      if (!this.db.users[candidate]) {
+        return candidate;
+      }
+      n = n >= 999999 ? 100000 : n + 1;
+    }
+    return String(crypto.randomInt(100000, 1000000));
+  }
+
+  private deriveDeterministicNumericUserId(oldId: string, taken: Set<string>): string {
+    const digest = crypto.createHash('sha256').update(oldId).digest();
+    let num = 100000 + (digest.readUInt32BE(0) % 900000);
+    for (let i = 0; i < 900000; i++) {
+      const candidate = String(num);
+      if (!taken.has(candidate)) {
+        return candidate;
+      }
+      num = num >= 999999 ? 100000 : num + 1;
+    }
+    return this.generateUniqueNumericUserId();
+  }
+
+  public getMigratedUserIdMap(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of this.migratedUserIdMap.entries()) {
+      out[k] = v;
+    }
+    return out;
+  }
+
+  private resolveMappedUserId(uid: string | undefined, mobile?: string): string {
+    const raw = String(uid || '').trim();
+    if (raw && this.migratedUserIdMap.has(raw)) {
+      return this.migratedUserIdMap.get(raw)!;
+    }
+    if (raw && this.db.users[raw]) {
+      return raw;
+    }
+    const cleanMobile = String(mobile || '').replace(/\D/g, '');
+    if (cleanMobile.length >= 10 && this.db.mobileIndex[cleanMobile]) {
+      return this.db.mobileIndex[cleanMobile];
+    }
+    return raw;
+  }
+
+  private normalizeUserIdsToSixDigits(): boolean {
+    const users = this.db.users || {};
+    const taken = new Set<string>(Object.keys(users));
+    const idMap: Record<string, string> = {};
+
+    for (const uid of Object.keys(users)) {
+      if (/^\d{6}$/.test(uid)) continue;
+      const newUid = this.deriveDeterministicNumericUserId(uid, taken);
+      taken.add(newUid);
+      idMap[uid] = newUid;
+      this.migratedUserIdMap.set(uid, newUid);
+    }
+
+    let changed = false;
+    const mapId = (id?: string) => {
+      if (!id) return id;
+      return idMap[id] || this.migratedUserIdMap.get(id) || id;
+    };
+
+    if (Object.keys(idMap).length > 0) {
+      changed = true;
+      for (const [oldUid, newUid] of Object.entries(idMap)) {
+        const stored = users[oldUid];
+        if (!stored) continue;
+        delete users[oldUid];
+        stored.profile.id = newUid;
+        if (stored.profile.referredBy) {
+          stored.profile.referredBy = mapId(stored.profile.referredBy);
+        }
+        if (Array.isArray(stored.profile.savedWallets)) {
+          stored.profile.savedWallets = stored.profile.savedWallets.map((w) =>
+            w.id === `primary_${oldUid}` ? { ...w, id: `primary_${newUid}` } : w
+          );
+        }
+        users[newUid] = stored;
+      }
+
+      // Ensure remaining 6-digit users also fix any referredBy pointing to migrated IDs
+      for (const stored of Object.values(users)) {
+        if (stored?.profile?.referredBy) {
+          const nextRefBy = mapId(stored.profile.referredBy);
+          if (nextRefBy !== stored.profile.referredBy) {
+            stored.profile.referredBy = nextRefBy;
+          }
+        }
+      }
+
+      for (const [mobile, uid] of Object.entries(this.db.mobileIndex || {})) {
+        const nextUid = mapId(uid);
+        if (nextUid && nextUid !== uid) {
+          this.db.mobileIndex[mobile] = nextUid;
+        }
+      }
+      for (const stored of Object.values(users)) {
+        const cleanMob = String(stored?.profile?.mobile || '').replace(/\D/g, '');
+        if (cleanMob.length >= 10 && stored?.profile?.id) {
+          this.db.mobileIndex[cleanMob] = stored.profile.id;
+        }
+      }
+
+      for (const [code, uid] of Object.entries(this.db.referralCodeIndex || {})) {
+        const nextUid = mapId(uid);
+        if (nextUid && nextUid !== uid) {
+          this.db.referralCodeIndex[code] = nextUid;
+        }
+      }
+
+      for (const sess of Object.values(this.db.sessions || {})) {
+        if (sess?.userId) {
+          sess.userId = mapId(sess.userId) || sess.userId;
+        }
+      }
+
+      if (this.db.taskClaims) {
+        for (const [uid, tc] of Object.entries(this.db.taskClaims)) {
+          const nextUid = mapId(uid) || uid;
+          if (nextUid !== uid) {
+            delete this.db.taskClaims[uid];
+            this.db.taskClaims[nextUid] = { ...tc, userId: nextUid };
+          } else if (tc?.userId) {
+            tc.userId = mapId(tc.userId) || tc.userId;
+          }
+        }
+      }
+
+      if (this.db.orderMilestoneClaims) {
+        for (const [uid, recMap] of Object.entries(this.db.orderMilestoneClaims)) {
+          const nextUid = mapId(uid) || uid;
+          if (nextUid !== uid) {
+            delete this.db.orderMilestoneClaims[uid];
+            const updatedRecs: typeof recMap = {};
+            for (const [k, v] of Object.entries(recMap || {})) {
+              updatedRecs[k] = { ...v, userId: nextUid };
+            }
+            this.db.orderMilestoneClaims[nextUid] = updatedRecs;
+          }
+        }
+      }
+
+      if (this.db.dailyLoginClaims) {
+        for (const [uid, recMap] of Object.entries(this.db.dailyLoginClaims)) {
+          const nextUid = mapId(uid) || uid;
+          if (nextUid !== uid) {
+            delete this.db.dailyLoginClaims[uid];
+            const updatedRecs: typeof recMap = {};
+            for (const [k, v] of Object.entries(recMap || {})) {
+              updatedRecs[k] = { ...v, userId: nextUid };
+            }
+            this.db.dailyLoginClaims[nextUid] = updatedRecs;
+          }
+        }
+      }
+
+      if (this.db.sharerFingerprints) {
+        for (const [uid, fps] of Object.entries(this.db.sharerFingerprints)) {
+          const nextUid = mapId(uid) || uid;
+          if (nextUid !== uid) {
+            delete this.db.sharerFingerprints[uid];
+            const existing = this.db.sharerFingerprints[nextUid] || [];
+            this.db.sharerFingerprints[nextUid] = Array.from(new Set([...existing, ...(fps || [])]));
+          }
+        }
+      }
+    }
+
+    if (this.migratedUserIdMap.size > 0) {
+      for (const o of this.db.orders || []) {
+        const nextUid = mapId(o.userId);
+        if (nextUid && nextUid !== o.userId) {
+          o.userId = nextUid;
+          changed = true;
+        }
+      }
+      for (const w of this.db.withdrawals || []) {
+        const nextUid = mapId(w.userId);
+        if (nextUid && nextUid !== w.userId) {
+          w.userId = nextUid;
+          changed = true;
+        }
+      }
+      for (const l of this.db.ledger || []) {
+        const nextUid = mapId(l.userId);
+        if (nextUid && nextUid !== l.userId) {
+          l.userId = nextUid;
+          changed = true;
+        }
+      }
+      for (const r of this.db.referrals || []) {
+        const nextRef = mapId(r.referrerUserId);
+        const nextRed = mapId(r.referredUserId);
+        if (nextRef && nextRef !== r.referrerUserId) {
+          r.referrerUserId = nextRef;
+          changed = true;
+        }
+        if (nextRed && nextRed !== r.referredUserId) {
+          r.referredUserId = nextRed;
+          changed = true;
+        }
+      }
+      for (const t of this.db.transfers || []) {
+        const nextS = mapId(t.senderUserId);
+        const nextR = mapId(t.recipientUserId);
+        if (nextS && nextS !== t.senderUserId) {
+          t.senderUserId = nextS;
+          changed = true;
+        }
+        if (nextR && nextR !== t.recipientUserId) {
+          t.recipientUserId = nextR;
+          changed = true;
+        }
+      }
+      for (const t of this.db.tickets || []) {
+        const nextUid = mapId(t.userId);
+        if (nextUid && nextUid !== t.userId) {
+          t.userId = nextUid;
+          changed = true;
+        }
+      }
+      for (const n of this.db.notifications || []) {
+        if (n.targetUserId) {
+          const nextUid = mapId(n.targetUserId);
+          if (nextUid && nextUid !== n.targetUserId) {
+            n.targetUserId = nextUid;
+            changed = true;
+          }
+        }
+      }
+      for (const a of this.db.auditLogs || []) {
+        if (a.targetId) {
+          const nextTarget = mapId(a.targetId);
+          if (nextTarget && nextTarget !== a.targetId) {
+            a.targetId = nextTarget;
+            changed = true;
+          }
+        }
+      }
+      for (const ev of this.db.shareEvents || []) {
+        const nextUid = mapId(ev.sharerUserId);
+        if (nextUid && nextUid !== ev.sharerUserId) {
+          ev.sharerUserId = nextUid;
+          changed = true;
+        }
+      }
+    }
+
+    return changed;
+  }
 
   private generateUniqueInviteCode(): string {
     const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -351,9 +614,10 @@ export class FinancialStore {
     this.db = this.load();
     this.migrateLegacyRushPayDb();
     this.seedDefaults();
-    const normalized = this.normalizeInviteCodesToSixChars();
-    if (normalized) {
-      this.save(false);
+    const migratedUserIds = this.normalizeUserIdsToSixDigits();
+    const normalizedInvites = this.normalizeInviteCodesToSixChars();
+    if (migratedUserIds || normalizedInvites) {
+      this.save(!migratedUserIds);
     } else if (!fs.existsSync(USERS_BACKEND_FILE)) {
       this.save(true);
     }
@@ -452,15 +716,22 @@ export class FinancialStore {
       return Number.isFinite(t) ? t : 0;
     };
 
-    // 1. Merge Users
-    for (const uDoc of bundle.users || []) {
+    // 1. Merge Users (process 6-digit numeric IDs before legacy usr_ docs when deduplicating by mobile)
+    const sortedCloudUsers = [...(bundle.users || [])].sort((a, b) => {
+      const aId = String(a?.profile?.id || a?.id || '');
+      const bId = String(b?.profile?.id || b?.id || '');
+      const aNum = /^\d{6}$/.test(aId) ? 0 : 1;
+      const bNum = /^\d{6}$/.test(bId) ? 0 : 1;
+      return aNum - bNum;
+    });
+    for (const uDoc of sortedCloudUsers) {
       const rawProfile = uDoc.profile && typeof uDoc.profile === 'object' ? uDoc.profile : null;
       const uid = String(rawProfile?.id || uDoc.id || '');
       const cleanMobile = String(rawProfile?.mobile || uDoc.mobile || '').replace(/\D/g, '');
       if (!uid || cleanMobile.length < 10) continue;
 
       const cred = credByUserId.get(uid) || credByMobile.get(cleanMobile);
-      const existingUid = this.db.mobileIndex[cleanMobile] || uid;
+      const existingUid = this.db.mobileIndex[cleanMobile] || this.migratedUserIdMap.get(uid) || uid;
       const existing = this.db.users[existingUid];
 
       const cloudSalt = uDoc.serverSalt || cred?.serverSalt || '';
@@ -657,9 +928,11 @@ export class FinancialStore {
     (this.db.orders || []).forEach((o, i) => orderIdxById.set(o.id, i));
     for (const co of bundle.orders || []) {
       if (!co?.id) continue;
+      const resolvedUid = this.resolveMappedUserId(co.userId, co.userMobile);
+      const normalizedCo = resolvedUid ? { ...co, userId: resolvedUid } : co;
       const existingIdx = orderIdxById.get(co.id);
       if (existingIdx === undefined) {
-        this.db.orders.push(co as BuyOrder);
+        this.db.orders.push(normalizedCo as BuyOrder);
         orderIdxById.set(co.id, this.db.orders.length - 1);
         mergedCount++;
       } else {
@@ -667,7 +940,7 @@ export class FinancialStore {
         if (parseTime(co.updatedAt) > parseTime(localOrder.updatedAt)) {
           this.db.orders[existingIdx] = {
             ...localOrder,
-            ...co,
+            ...normalizedCo,
             // Preserve local base64 screenshot if cloud stored placeholder
             paymentProofUrl:
               co.paymentProofUrl === '[stored_on_server]'
@@ -684,15 +957,17 @@ export class FinancialStore {
     (this.db.withdrawals || []).forEach((w, i) => wdIdxById.set(w.id, i));
     for (const cw of bundle.withdrawals || []) {
       if (!cw?.id) continue;
+      const resolvedUid = this.resolveMappedUserId(cw.userId, cw.userMobile);
+      const normalizedCw = resolvedUid ? { ...cw, userId: resolvedUid } : cw;
       const existingIdx = wdIdxById.get(cw.id);
       if (existingIdx === undefined) {
-        this.db.withdrawals.push(cw as SellWithdrawRequest);
+        this.db.withdrawals.push(normalizedCw as SellWithdrawRequest);
         wdIdxById.set(cw.id, this.db.withdrawals.length - 1);
         mergedCount++;
       } else {
         const localWd = this.db.withdrawals[existingIdx];
         if (parseTime(cw.updatedAt) > parseTime(localWd.updatedAt)) {
-          this.db.withdrawals[existingIdx] = { ...localWd, ...cw } as SellWithdrawRequest;
+          this.db.withdrawals[existingIdx] = { ...localWd, ...normalizedCw } as SellWithdrawRequest;
           mergedCount++;
         }
       }
@@ -702,7 +977,9 @@ export class FinancialStore {
     const ledgerIds = new Set((this.db.ledger || []).map((l) => l.id));
     for (const cl of bundle.ledger || []) {
       if (!cl?.id || ledgerIds.has(cl.id)) continue;
-      this.db.ledger.push(cl as LedgerEntry);
+      const resolvedUid = this.resolveMappedUserId(cl.userId);
+      const normalizedCl = resolvedUid ? { ...cl, userId: resolvedUid } : cl;
+      this.db.ledger.push(normalizedCl as LedgerEntry);
       ledgerIds.add(cl.id);
       mergedCount++;
     }
@@ -711,7 +988,12 @@ export class FinancialStore {
     const refIds = new Set((this.db.referrals || []).map((r) => r.id));
     for (const cr of bundle.referrals || []) {
       if (!cr?.id || refIds.has(cr.id)) continue;
-      this.db.referrals.push(cr as ReferralRewardRecord);
+      const normalizedCr = {
+        ...cr,
+        referrerUserId: this.resolveMappedUserId(cr.referrerUserId) || cr.referrerUserId,
+        referredUserId: this.resolveMappedUserId(cr.referredUserId, cr.referredUserMobile) || cr.referredUserId
+      };
+      this.db.referrals.push(normalizedCr as ReferralRewardRecord);
       refIds.add(cr.id);
       mergedCount++;
     }
@@ -725,6 +1007,9 @@ export class FinancialStore {
         cn.id === 'notif_1795943516226_ecc1e6' && cn.message === '9% commission active now'
           ? { ...cn, message: '5.6% commission active now' }
           : cn;
+      if (sanitizedNotif.targetUserId) {
+        sanitizedNotif.targetUserId = this.resolveMappedUserId(sanitizedNotif.targetUserId) || sanitizedNotif.targetUserId;
+      }
       this.db.notifications.push(sanitizedNotif as NotificationRecord);
       notifIds.add(cn.id);
       mergedCount++;
@@ -744,8 +1029,14 @@ export class FinancialStore {
     const shareIds = new Set(this.db.shareEvents.map((e) => e.id));
     for (const ev of bundle.shareEvents || []) {
       if (!ev?.id || shareIds.has(ev.id)) continue;
-      this.db.shareEvents.push(ev as ShareEventRecord);
+      const resolvedUid = this.resolveMappedUserId(ev.sharerUserId, ev.sharerMobile);
+      const normalizedEv = resolvedUid ? { ...ev, sharerUserId: resolvedUid } : ev;
+      this.db.shareEvents.push(normalizedEv as ShareEventRecord);
       shareIds.add(ev.id);
+      mergedCount++;
+    }
+
+    if (this.normalizeUserIdsToSixDigits()) {
       mergedCount++;
     }
 
@@ -790,9 +1081,9 @@ export class FinancialStore {
         }
 
         const targetUserId =
-          lu.id && !this.db.users[String(lu.id)]
+          lu.id && /^\d{6}$/.test(String(lu.id)) && !this.db.users[String(lu.id)]
             ? String(lu.id)
-            : `usr_leg_${crypto.randomBytes(6).toString('hex')}`;
+            : this.generateUniqueNumericUserId();
         legacyUserIdMap[String(lu.id)] = targetUserId;
         migratedUserIds.add(targetUserId);
 
@@ -1380,7 +1671,7 @@ export class FinancialStore {
       this.db.tickets = [
         {
           id: 'tkt_demo_101',
-          userId: 'usr_rush_demo_001',
+          userId: '100001',
           userName: 'Vikram Malhotra',
           userMobile: '9876543210',
           subject: 'Deposit confirmation query for ₹5,000 order',
@@ -1406,7 +1697,7 @@ export class FinancialStore {
     if (!this.db.mobileIndex[demoMobile]) {
       const salt = crypto.randomBytes(16).toString('hex');
       const pinSalt = crypto.randomBytes(16).toString('hex');
-      const userId = 'usr_rush_demo_001';
+      const userId = this.db.users['100001'] ? this.generateUniqueNumericUserId() : '100001';
       const user: StoredUser = {
         profile: {
           id: userId,
@@ -1497,7 +1788,7 @@ export class FinancialStore {
       throw new Error('An account with this mobile number already exists');
     }
 
-    const userId = `usr_${crypto.randomBytes(8).toString('hex')}`;
+    const userId = this.generateUniqueNumericUserId();
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashSecret(params.password, salt);
     const userReferralCode = this.generateUniqueInviteCode();
@@ -2018,7 +2309,7 @@ export class FinancialStore {
     }
 
     // Create new account and securely hash password
-    const newUserId = `usr_${crypto.randomBytes(8).toString('hex')}`;
+    const newUserId = this.generateUniqueNumericUserId();
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashSecret(params.password, salt);
     const verifier = computeSyncVerifier(params.password);
